@@ -216,7 +216,7 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					% Dependents are snapshotted now, not at unsuppress, so failures born during
 					% the window stay new. Never-alerted systems get no baseline (#329).
 					DependentsPreExisting = maps:from_list(
-						[{Dep, snapshot_failing(Dep, SystemMap)}
+						[{Dep, snapshot_failing(Dep, SystemMap, SuppressionMap)}
 							|| Dep <- depends_on:find_dependent_systems(System, SystemMap),
 								(maps:get(Dep, SystemMap))#system_state.alerted]),
 					NewSuppressionMap = maps:put(System, #suppression_window{expiry_time = ExpiryTime, pre_existing = PreExisting,
@@ -243,7 +243,7 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					% failures as new — correct conservative default.
 					{WindowPreExisting, DependentsPreExisting} = case maps:get(System, SuppressionMap) of
 						#suppression_window{pre_existing = PE, dependents_pre_existing = DPE} -> {PE, DPE};
-						_ -> {#{}, #{}}
+						#pending_verification{pre_existing = PE} -> {PE, #{}}
 					end,
 					NewSuppressionMap = maps:put(System, #pending_verification{sources = Sources, pre_existing = WindowPreExisting}, SuppressionMap),
 					logger:notice("Suppression window closed for ~p — awaiting verification poll", [System]),
@@ -253,13 +253,17 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					FinalSuppressionMap = lists:foldl(fun(DepSystem, SM) ->
 						DepSources = alerting:collect_active_sources(DepSystem, SystemMap),
 						logger:notice("Cascading pending_verification to ~p (has checks depending on ~p)", [DepSystem, System]),
-						% An entry the dependent already has carries an older baseline; keep it.
-						DepPreExisting = case maps:get(DepSystem, SM, undefined) of
-							#pending_verification{pre_existing = Earlier} -> Earlier;
-							#suppression_window{pre_existing = Earlier} -> Earlier;
-							undefined -> maps:get(DepSystem, DependentsPreExisting, #{})
-						end,
-						maps:put(DepSystem, #pending_verification{sources = DepSources, pre_existing = DepPreExisting}, SM)
+						case maps:get(DepSystem, SM, undefined) of
+							% Mid-deploy itself: its own unsuppress will verify it against its own baseline.
+							#suppression_window{} -> SM;
+							Existing ->
+								% An existing pending entry carries an older baseline; keep it.
+								DepPreExisting = case Existing of
+									#pending_verification{pre_existing = Earlier} -> Earlier;
+									undefined -> maps:get(DepSystem, DependentsPreExisting, #{})
+								end,
+								maps:put(DepSystem, #pending_verification{sources = DepSources, pre_existing = DepPreExisting}, SM)
+						end
 					end, NewSuppressionMap, DependentSystems),
 					SystemList = status:build_system_list(SystemMap, FinalSuppressionMap),
 					Publish(SystemList),
@@ -269,6 +273,15 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					{reply, ok, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish}}
 			end
 	end.
+
+% As snapshot_failing/2, omitting checks which are dependency-suppressed, as nobody was told about those.
+snapshot_failing(System, SystemMap, SuppressionMap) ->
+	maps:map(fun(_Host, Keys) ->
+		#system_state{normalised_cache = Cache} = maps:get(System, SystemMap),
+		sets:filter(fun(Key) ->
+			not depends_on:is_dependency_suppressed(maps:get(Key, Cache), System, SuppressionMap)
+		end, Keys)
+	end, snapshot_failing(System, SystemMap)).
 
 % Per-Host set of the system's currently failing check keys.
 snapshot_failing(System, SystemMap) ->
@@ -332,6 +345,39 @@ snapshot_failing(System, SystemMap) ->
 
 	cascade_never_alerted_system_still_alerts_test() ->
 		verify_repos(deploy_dns(cascade_fixture(false)), #{}),
+		?assertEqual(1, count_notifications(0)).
+
+	suppress_system(System, State) ->
+		{reply, ok, NewState} = handle_call({suppress, System}, from, State),
+		NewState.
+
+	unsuppress_system(System, State) ->
+		{reply, ok, NewState} = handle_call({unsuppress, System}, from, State),
+		NewState.
+
+	add_system(System, State) ->
+		SystemMap = element(1, State),
+		setelement(1, State, SystemMap#{System => #system_state{host=System, system_type=system}}).
+
+	% A dependency finishing while the dependent is mid-deploy leaves the dependent's window alone.
+	cascade_onto_mid_deploy_system_keeps_its_baseline_test() ->
+		Start = add_system("lucos_router", cascade_fixture(true)),
+		Deploying = suppress_system("lucos_dns", suppress_system("lucos_repos", Start)),
+		Window = maps:get("lucos_repos", element(2, Deploying)),
+		AfterDns = unsuppress_system("lucos_dns", Deploying),
+		?assertEqual(Window, maps:get("lucos_repos", element(2, AfterDns))),
+		verify_repos(unsuppress_system("lucos_repos", AfterDns), #{}),
+		?assertEqual(0, count_notifications(0)).
+
+	% A failure hidden by one dependency's window isn't baselined by a second dependency's suppress.
+	cascade_hidden_failure_not_baselined_by_second_dependency_test() ->
+		Start = add_system("lucos_router", cascade_fixture(true)),
+		Broken = #{<<"fetch-info">> => #{<<"ok">> => false, <<"failThreshold">> => 1,
+			<<"dependsOn">> => [<<"lucos_router">>, <<"lucos_dns">>]}},
+		Hidden = verify_repos(suppress_system("lucos_router", Start), Broken),
+		Done = unsuppress_system("lucos_router", unsuppress_system("lucos_dns", suppress_system("lucos_dns", Hidden))),
+		drain_notifications(),
+		verify_repos(Done, #{}),
 		?assertEqual(1, count_notifications(0)).
 
 	% A second dependency deploy before verification keeps the first baseline.

@@ -84,7 +84,7 @@ The `pending_verification` path originally alerted unconditionally whenever `Fai
 
 **Why `pre_existing` is the load-bearing baseline (not `OldNormalisedCache`):** a check born *inside* the deploy window is absent from `pre_existing` (which was snapshotted at suppress-time) but present in `OldNormalisedCache` by the time `pending_verification` resolves. Using `OldNormalisedCache` as the baseline would treat such a check as "already known" and suppress it — silently hiding a failure introduced by the deploy. `pre_existing` preserves the guarantee: a failure that appeared during the window is a new entry and still fires the alert.
 
-**Threaded through `pending_verification`:** `pre_existing` is copied from the closing `#suppression_window` into the `#pending_verification` record at `unsuppress` time. Cascaded dependent-system entries get their own baseline (#329), snapshotted when the dependency is *suppressed* so that failures born during its window are still new, and only for systems with `alerted = true`. A dependent which already has a suppression or pending entry keeps that entry's older baseline.
+**Threaded through `pending_verification`:** `pre_existing` is copied from the closing `#suppression_window` into the `#pending_verification` record at `unsuppress` time. Cascaded dependent-system entries get their own baseline (#329), snapshotted when the dependency is *suppressed* so that failures born during its window are still new, and only for systems with `alerted = true`. Checks which are dependency-suppressed at that moment are left out of the baseline. A dependent in its own suppression window is left alone; one already pending verification keeps its older baseline.
 
 ## Alternatives considered
 
