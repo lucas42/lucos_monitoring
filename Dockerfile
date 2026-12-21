@@ -21,6 +21,7 @@ RUN curl -s "https://configy.l42.eu/hosts/http" -H "Accept: application/json" > 
 # etc. have no http_port and so are absent from /systems/http above).
 RUN curl -s "https://configy.l42.eu/systems" -H "Accept: application/json" > config/all-systems-list.json
 RUN curl -s "https://configy.l42.eu/components" -H "Accept: application/json" > config/ci-components-list.json
+RUN curl -s "https://configy.l42.eu/scripts" -H "Accept: application/json" > config/ci-scripts-list.json
 
 FROM debian:trixie
 ARG VERSION

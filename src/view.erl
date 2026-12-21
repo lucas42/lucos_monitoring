@@ -73,6 +73,7 @@ statusToCssClass(Status) -> atom_to_list(Status).
 typeToEmoji(system)    -> {"&#127961;&#65039;", "System"};     % 🏙️
 typeToEmoji(host)      -> {"&#128421;&#65039;", "Host"};       % 🖥️
 typeToEmoji(component) -> {"&#128451;&#65039;", "Component"};  % 🗃️
+typeToEmoji(script)    -> {"&#128220;", "Script"};           % 📜
 typeToEmoji(_)         -> {"&#10068;", "Unknown type"}.        % ❔
 
 % Returns a human-readable string for a duration in seconds.
@@ -416,6 +417,11 @@ renderAll(Systems) ->
 		{Emoji, Label} = typeToEmoji(component),
 		?assert(string:str(Emoji, "&#128451;") > 0, "component must use card file box emoji (U+1F5C3)"),
 		?assertEqual("Component", Label).
+
+	typeToEmoji_script_test() ->
+		{Emoji, Label} = typeToEmoji(script),
+		?assert(string:str(Emoji, "&#128220;") > 0, "script must use scroll emoji (U+1F4DC)"),
+		?assertEqual("Script", Label).
 
 	typeToEmoji_unknown_type_test() ->
 		{Emoji, Label} = typeToEmoji(not_a_real_type),
