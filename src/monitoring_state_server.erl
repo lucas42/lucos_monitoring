@@ -212,7 +212,7 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					% Per-Host because the pre-existing snapshot is keyed by Host (domain) for
 					% partitioning in state_change. A system could in principle span multiple
 					% hosts (today it's 1:1; the data model supports more).
-					PreExisting = snapshot_failing(System, SystemMap),
+					PreExisting = snapshot_failing(System, SystemMap, SuppressionMap),
 					% Dependents are snapshotted now, not at unsuppress, so failures born during
 					% the window stay new. Never-alerted systems get no baseline (#329).
 					DependentsPreExisting = maps:from_list(
@@ -379,6 +379,18 @@ snapshot_failing(System, SystemMap) ->
 		drain_notifications(),
 		verify_repos(Done, #{}),
 		?assertEqual(1, count_notifications(0)).
+
+	% Nor is it baselined by the dependent's own deploy, whichever window closes first.
+	hidden_failure_not_baselined_by_own_deploy_test() ->
+		Start = add_system("lucos_router", cascade_fixture(true)),
+		Broken = #{<<"fetch-info">> => #{<<"ok">> => false, <<"failThreshold">> => 1, <<"dependsOn">> => <<"lucos_router">>}},
+		Deploying = suppress_system("lucos_repos", verify_repos(suppress_system("lucos_router", Start), Broken)),
+		lists:foreach(fun([First, Second]) ->
+			Done = unsuppress_system(Second, unsuppress_system(First, Deploying)),
+			drain_notifications(),
+			verify_repos(Done, #{}),
+			?assertEqual(1, count_notifications(0))
+		end, [["lucos_router", "lucos_repos"], ["lucos_repos", "lucos_router"]]).
 
 	% A second dependency deploy before verification keeps the first baseline.
 	cascade_keeps_earlier_baseline_test() ->
