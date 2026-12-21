@@ -85,9 +85,16 @@ state_change(SystemContext, SuppressionMap, Notifiers) ->
 				undefined ->
 					case maps:size(FailingNow) > 0 of
 						true ->
-							% A non-suppressed alert email goes out → mark the episode alerted.
-							logger:notice("Checks' state changed for ~p on ~p", [System, Host]),
-							notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers),
+							% A partial recovery isn't news. An un-alerted episode still owes its first alert.
+							GainedFailure = maps:size(maps:without(maps:keys(WasFailing), FailingNow)) > 0,
+							case GainedFailure orelse not OldAlerted of
+								true ->
+									% A non-suppressed alert email goes out → mark the episode alerted.
+									logger:notice("Checks' state changed for ~p on ~p", [System, Host]),
+									notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers);
+								false ->
+									logger:notice("No new failures for ~p on ~p, still failing: ~p — not re-alerting", [System, Host, maps:keys(FailingNow)])
+							end,
 							{SuppressionMap, true};
 						false ->
 							% Fully healthy → recovery. Emit the all-clear iff we alerted this
@@ -232,6 +239,35 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		after 100 ->
 			?assert(false, "Expected alert on non-dep-suppressed checks")
 		end.
+
+	% Runs an un-suppressed state_change from one failing set to another, returning the failing sets notified.
+	alerts_for_transition(Before, After, Alerted) ->
+		Failing = fun(Keys) -> maps:from_list([{Key, #{<<"ok">> => false}} || Key <- Keys]) end,
+		drain_notifications(),
+		state_change(#{host => "host1", system => "lucos_foo", current_checks => Failing(After),
+		               was_failing => Failing(Before), metrics => #{}, alerted => Alerted},
+		             #{}, [recording_notifier(self())]),
+		received_failing_sets().
+
+	received_failing_sets() ->
+		receive {notified, #{failing_checks := Checks}} -> [lists:sort(maps:keys(Checks)) | received_failing_sets()]
+		after 0 -> []
+		end.
+
+	state_change_partial_recovery_sends_nothing_test() ->
+		?assertEqual([], alerts_for_transition([<<"x">>, <<"y">>], [<<"x">>], true)).
+
+	state_change_additional_failure_alerts_test() ->
+		?assertEqual([[<<"x">>, <<"y">>]], alerts_for_transition([<<"x">>], [<<"x">>, <<"y">>], true)).
+
+	state_change_full_recovery_sends_all_clear_test() ->
+		?assertEqual([[]], alerts_for_transition([<<"x">>], [], true)).
+
+	state_change_swapped_failure_alerts_test() ->
+		?assertEqual([[<<"y">>]], alerts_for_transition([<<"x">>], [<<"y">>], true)).
+
+	state_change_partial_recovery_alerts_if_never_alerted_test() ->
+		?assertEqual([[<<"x">>]], alerts_for_transition([<<"x">>, <<"y">>], [<<"x">>], false)).
 
 	% state_change: pre-existing failure during active window → Suppressed=false (continuing problem).
 	state_change_pre_existing_alerts_unsuppressed_test() ->
