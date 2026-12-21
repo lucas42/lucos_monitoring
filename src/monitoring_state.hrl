@@ -12,7 +12,9 @@
 	normalised_cache  = #{},
 	metrics           = #{},
 	source_timestamps = #{},
-	alerted           = false
+	alerted           = false,
+	% Keys of the still-failing checks which have been emailed about.
+	alerted_checks    = sets:new([{version, 2}])
 }).
 
 % Active deploy-window entry in SuppressionMap.

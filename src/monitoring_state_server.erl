@@ -25,7 +25,8 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				normalised_cache  = OldNormalisedCache,
 				metrics           = OldMetrics,
 				source_timestamps = OldSourceTimestamps,
-				alerted           = OldAlerted
+				alerted           = OldAlerted,
+				alerted_checks    = OldAlertedChecks
 			} = maps:get(System, SystemMap, #system_state{}),
 			NewSourceChecksMap = maps:put(Source, SourceChecks, OldSourceChecksMap),
 			NewMergedChecks = check_normalisation:mergeSourceChecks(NewSourceChecksMap),
@@ -63,10 +64,10 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 			end,
 			% Each branch yields {NewSuppressionMap, NewAlerted}: the suppression-window
 			% bookkeeping plus the new value of the sticky per-episode Alerted flag.
-			{NewSuppressionMap, NewAlerted} = case IsFirstSeen of
+			{NewSuppressionMap, NewAlerted, EmailedKeys} = case IsFirstSeen of
 				true ->
 					logger:notice("Warm-up: skipping alert for ~p on first poll", [System]),
-					{SuppressionMap, false};
+					{SuppressionMap, false, []};
 				false ->
 					case maps:get(System, SuppressionMap, undefined) of
 						#pending_verification{sources = PendingSources, pre_existing = PreExisting} ->
@@ -99,10 +100,10 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 												true ->
 													logger:notice("Service ~p still unhealthy after deploy — alerting", [System]),
 													alerting:notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers),
-													{maps:remove(System, SuppressionMap), true};
+													{maps:remove(System, SuppressionMap), true, maps:keys(FailingNow)};
 												false ->
 													logger:notice("Service ~p still unhealthy after deploy but failing set unchanged — suppressing re-alert", [System]),
-													{maps:remove(System, SuppressionMap), OldAlerted}
+													{maps:remove(System, SuppressionMap), OldAlerted, []}
 											end;
 										false ->
 											% Recovery after deploy: emit the all-clear iff we actually
@@ -112,12 +113,12 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 											% ok=false sits in OldNormalisedCache) and so produced an
 											% orphaned all-clear (#264). See ADR-0003.
 											alerting:maybe_emit_recovery(OldAlerted, NotificationBase, System, Host, Notifiers),
-											{maps:remove(System, SuppressionMap), false}
+											{maps:remove(System, SuppressionMap), false, []}
 									end;
 								false ->
 									% Pre_existing is threaded forward so the final verification
 									% poll has the correct suppress-time baseline.
-									{maps:put(System, #pending_verification{sources = Remaining, pre_existing = PreExisting}, SuppressionMap), OldAlerted}
+									{maps:put(System, #pending_verification{sources = Remaining, pre_existing = PreExisting}, SuppressionMap), OldAlerted, []}
 							end;
 						_ ->
 							case check_normalisation:meaningfulChange(OldNormalisedCache, NormalisedChecks)
@@ -129,15 +130,20 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 										current_checks => NormalisedChecks,
 										was_failing => check_normalisation:failingChecks(OldNormalisedCache),
 										metrics => NewMetrics,
-										alerted => OldAlerted
+										alerted => OldAlerted,
+										alerted_checks => OldAlertedChecks
 									},
 									alerting:state_change(SystemContext, SuppressionMap, Notifiers);
 								false ->
-									{SuppressionMap, OldAlerted}
+									{SuppressionMap, OldAlerted, []}
 							end
 					end
 			end,
 			AnnotatedChecks = status:annotateCheckStatuses(NormalisedChecks),
+			% A check which stops failing is forgotten, so failing again counts as new.
+			StillFailing = check_normalisation:failingChecks(NormalisedChecks),
+			NewAlertedChecks = sets:filter(fun(Key) -> maps:is_key(Key, StillFailing) end,
+				sets:union(OldAlertedChecks, sets:from_list(EmailedKeys, [{version, 2}]))),
 			% Record the current time for this source. Used by the view to render
 			% a per-section freshness indicator that reveals data-source-dark states.
 			NewSourceTimestamps = maps:put(Source, erlang:system_time(second), OldSourceTimestamps),
@@ -148,7 +154,8 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				normalised_cache  = AnnotatedChecks,
 				metrics           = NewMetrics,
 				source_timestamps = NewSourceTimestamps,
-				alerted           = NewAlerted
+				alerted           = NewAlerted,
+				alerted_checks    = NewAlertedChecks
 			}, SystemMap),
 			% Always publish an SSE event on every updateSystem cast.
 			% The source timestamps are updated on every poll, and the client uses them
@@ -264,6 +271,32 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
+
+	% A check hidden by a dependency window which expires uncleared is still emailed
+	% when another check recovers.
+	partial_recovery_emails_never_announced_failure_test() ->
+		A = #{<<"a">> => #{<<"ok">> => false, <<"failThreshold">> => 1}},
+		AOk = #{<<"a">> => #{<<"ok">> => true}},
+		B = #{<<"b">> => #{<<"ok">> => false, <<"failThreshold">> => 1, <<"dependsOn">> => <<"lucos_dep">>}},
+		Poll = fun(Checks, State) ->
+			{noreply, NewState} = handle_cast({updateSystem, "host1", "lucos_foo", system, info, Checks, #{}}, State),
+			NewState
+		end,
+		SystemMap = #{"lucos_dep" => #system_state{host="dep", system_type=system}},
+		Notifier = recording_notifier(self()),
+		Warm = Poll(AOk, {SystemMap, #{}, [Notifier], #{}, fun(_) -> ok end}),
+		Alerted = Poll(A, Warm),
+		{reply, ok, Suppressed} = handle_call({suppress, "lucos_dep"}, from, Alerted),
+		Hidden = Poll(maps:merge(A, B), Suppressed),
+		Expired = setelement(2, Hidden, #{"lucos_dep" => #suppression_window{expiry_time = 0, pre_existing = #{}}}),
+		drain_notifications(),
+		Poll(maps:merge(AOk, B), Expired),
+		receive
+			{notified, #{failing_checks := Failing, suppressed := false}} ->
+				?assertEqual([<<"b">>], maps:keys(Failing))
+		after 100 ->
+			?assert(false, "Expected an alert for the never-announced check")
+		end.
 
 	% First update for a system stores its state but doesn't alert (warm-up grace period).
 	warmup_first_update_stores_state_test() ->

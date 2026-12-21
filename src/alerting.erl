@@ -44,10 +44,10 @@ notify_all(Notification, Notifiers) ->
 
 % SystemContext bundles all per-system fields state_change needs across its
 % multiple internal notify_all dispatch sites:
-%   host, system, current_checks, was_failing, metrics, alerted.
+%   host, system, current_checks, was_failing, metrics, alerted, alerted_checks.
 % `alerted` is the sticky per-episode "did we email an alert?" flag (see ADR-0003).
-% state_change returns {NewSuppressionMap, NewAlerted}: the suppression bookkeeping
-% plus the updated flag. SuppressionMap is a separate arg because state_change can
+% state_change returns {NewSuppressionMap, NewAlerted, EmailedKeys}: the suppression bookkeeping,
+% the updated flag and the keys of any checks emailed about by this call. SuppressionMap is a separate arg because state_change can
 % return a modified copy; bundling it would force unwrap-on-return at callers.
 state_change(SystemContext, SuppressionMap, Notifiers) ->
 	#{
@@ -56,7 +56,8 @@ state_change(SystemContext, SuppressionMap, Notifiers) ->
 		current_checks := SystemChecks,
 		was_failing := WasFailing,
 		metrics := SystemMetrics,
-		alerted := OldAlerted
+		alerted := OldAlerted,
+		alerted_checks := AlertedChecks
 	} = SystemContext,
 	AllFailing = check_normalisation:failingChecks(SystemChecks),
 	% Filter out checks whose dependsOn system is currently under an active suppression window.
@@ -78,29 +79,30 @@ state_change(SystemContext, SuppressionMap, Notifiers) ->
 			% recovery; a suppressed-only episode stays un-alerted).
 			logger:notice("All failing checks on ~p suppressed via dependency: ~p", [System, maps:keys(AllFailing)]),
 			notify_all(NotificationBase#{failing_checks => AllFailing, suppressed => true}, Notifiers),
-			{SuppressionMap, OldAlerted};
+			{SuppressionMap, OldAlerted, []};
 		false ->
 			% FailingNow contains only non-dep-suppressed checks. Apply system-level suppression logic.
 			case maps:get(System, SuppressionMap, undefined) of
 				undefined ->
 					case maps:size(FailingNow) > 0 of
 						true ->
-							% A partial recovery isn't news. An un-alerted episode still owes its first alert.
-							GainedFailure = maps:size(maps:without(maps:keys(WasFailing), FailingNow)) > 0,
-							case GainedFailure orelse not OldAlerted of
+							% A partial recovery isn't news. Compared with what was emailed, not with
+							% what was failing, as suppressed failures were never announced.
+							case lists:any(fun(Key) -> not sets:is_element(Key, AlertedChecks) end, maps:keys(FailingNow)) of
 								true ->
 									% A non-suppressed alert email goes out → mark the episode alerted.
 									logger:notice("Checks' state changed for ~p on ~p", [System, Host]),
-									notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers);
+									notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers),
+									{SuppressionMap, true, maps:keys(FailingNow)};
 								false ->
-									logger:notice("No new failures for ~p on ~p, still failing: ~p — not re-alerting", [System, Host, maps:keys(FailingNow)])
-							end,
-							{SuppressionMap, true};
+									logger:notice("No new failures for ~p on ~p, still failing: ~p — not re-alerting", [System, Host, maps:keys(FailingNow)]),
+									{SuppressionMap, OldAlerted, []}
+							end;
 						false ->
 							% Fully healthy → recovery. Emit the all-clear iff we alerted this
 							% episode (OldAlerted). Supersedes #252's prevFailing guard; see ADR-0003.
 							maybe_emit_recovery(OldAlerted, NotificationBase, System, Host, Notifiers),
-							{SuppressionMap, false}
+							{SuppressionMap, false, []}
 					end;
 				#suppression_window{pre_existing = PreExisting} ->
 					case not windowExpired(System, SuppressionMap) of
@@ -129,17 +131,17 @@ state_change(SystemContext, SuppressionMap, Notifiers) ->
 									notify_all(NotificationBase#{failing_checks => NewlyFailing, suppressed => true}, Notifiers);
 								false -> ok
 							end,
-							{SuppressionMap, OldAlerted orelse PreExistingAlerted};
+							{SuppressionMap, OldAlerted orelse PreExistingAlerted, maps:keys(PreExistingFailing)};
 						false ->
 							logger:error("Suppression window for ~p expired without being cleared - deploy may have taken longer than 10 minutes", [System]),
 							case maps:size(FailingNow) > 0 of
 								true ->
 									logger:notice("Checks' state changed for ~p on ~p", [System, Host]),
 									notify_all(NotificationBase#{failing_checks => FailingNow, suppressed => false}, Notifiers),
-									{maps:remove(System, SuppressionMap), true};
+									{maps:remove(System, SuppressionMap), true, maps:keys(FailingNow)};
 								false ->
 									maybe_emit_recovery(OldAlerted, NotificationBase, System, Host, Notifiers),
-									{maps:remove(System, SuppressionMap), false}
+									{maps:remove(System, SuppressionMap), false, []}
 							end
 					end
 			end
@@ -209,7 +211,7 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1.example.com", system => "lucos_time",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false, alerted_checks => sets:new([{version, 2}])},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1.example.com", system := "lucos_time", suppressed := true}} ->
@@ -229,7 +231,7 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1.example.com", system => "lucos_time",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false, alerted_checks => sets:new([{version, 2}])},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1.example.com", system := "lucos_time", failing_checks := FailingNow, suppressed := false}} ->
@@ -240,12 +242,13 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 			?assert(false, "Expected alert on non-dep-suppressed checks")
 		end.
 
-	% Runs an un-suppressed state_change from one failing set to another, returning the failing sets notified.
-	alerts_for_transition(Before, After, Alerted) ->
-		Failing = fun(Keys) -> maps:from_list([{Key, #{<<"ok">> => false}} || Key <- Keys]) end,
+	% Runs an un-suppressed state_change, returning the failing sets notified.
+	alerts_for_transition(Emailed, After) ->
+		Failing = maps:from_list([{Key, #{<<"ok">> => false}} || Key <- After]),
 		drain_notifications(),
-		state_change(#{host => "host1", system => "lucos_foo", current_checks => Failing(After),
-		               was_failing => Failing(Before), metrics => #{}, alerted => Alerted},
+		state_change(#{host => "host1", system => "lucos_foo", current_checks => Failing,
+		               was_failing => #{}, metrics => #{}, alerted => Emailed =/= [],
+		               alerted_checks => sets:from_list(Emailed, [{version, 2}])},
 		             #{}, [recording_notifier(self())]),
 		received_failing_sets().
 
@@ -255,19 +258,19 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		end.
 
 	state_change_partial_recovery_sends_nothing_test() ->
-		?assertEqual([], alerts_for_transition([<<"x">>, <<"y">>], [<<"x">>], true)).
+		?assertEqual([], alerts_for_transition([<<"x">>, <<"y">>], [<<"x">>])).
 
 	state_change_additional_failure_alerts_test() ->
-		?assertEqual([[<<"x">>, <<"y">>]], alerts_for_transition([<<"x">>], [<<"x">>, <<"y">>], true)).
+		?assertEqual([[<<"x">>, <<"y">>]], alerts_for_transition([<<"x">>], [<<"x">>, <<"y">>])).
 
 	state_change_full_recovery_sends_all_clear_test() ->
-		?assertEqual([[]], alerts_for_transition([<<"x">>], [], true)).
+		?assertEqual([[]], alerts_for_transition([<<"x">>], [])).
 
 	state_change_swapped_failure_alerts_test() ->
-		?assertEqual([[<<"y">>]], alerts_for_transition([<<"x">>], [<<"y">>], true)).
+		?assertEqual([[<<"y">>]], alerts_for_transition([<<"x">>], [<<"y">>])).
 
-	state_change_partial_recovery_alerts_if_never_alerted_test() ->
-		?assertEqual([[<<"x">>]], alerts_for_transition([<<"x">>, <<"y">>], [<<"x">>], false)).
+	state_change_never_emailed_failure_alerts_test() ->
+		?assertEqual([[<<"x">>]], alerts_for_transition([], [<<"x">>])).
 
 	% state_change: pre-existing failure during active window → Suppressed=false (continuing problem).
 	state_change_pre_existing_alerts_unsuppressed_test() ->
@@ -278,7 +281,7 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_backups",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false, alerted_checks => sets:new([{version, 2}])},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1", system := "lucos_backups", failing_checks := FailingNow, suppressed := false}} ->
@@ -296,7 +299,7 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_foo",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false, alerted_checks => sets:new([{version, 2}])},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1", system := "lucos_foo", failing_checks := FailingNow, suppressed := true}} ->
@@ -318,7 +321,7 @@ partitionByPreExisting(FailingNow, HostPreExisting) ->
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_foo",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, alerted => false, alerted_checks => sets:new([{version, 2}])},
 		             SuppressionMap, [Notifier]),
 		% Collect both notifications — order is not guaranteed.
 		Notifications = collect_notifications(2, []),
