@@ -178,3 +178,24 @@ The existing tests don't cover rule 3 (no all-clear while a failure is hidden): 
 ## Deferred work
 
 The implementation is tracked in [#341](https://github.com/lucas42/lucos_monitoring/issues/341).
+
+## Amendment (2026-12-22): a limit on waiting for fresh results
+
+Deploy rule 1 says that when a deploy finishes, monitoring waits for fresh results before comparing them with the last email. It doesn't say how long. If something that reports on the system has stopped reporting, the wait never ends, and no emails are sent about that system.
+
+**The wait ends 5 minutes after the deploy finishes, even if a source hasn't reported.** The next results to arrive are then compared with the last email, as normal. Checks from the missing source keep their last known result.
+
+The limit also applies to the wait after a deploy of something the system depends on. A new deploy starts a new wait when it finishes.
+
+For example, `lucos_repos` deploys while `lucos_schedule_tracker`, which reports on its scheduled jobs, is down. The deploy breaks its `database` check:
+
+| | Email about `lucos_repos` |
+|---|---|
+| Without a limit | None until the tracker is back |
+| With the limit | "1 failing check: database", about 5 minutes after the deploy finishes |
+
+Every source normally reports about once a minute, so 5 minutes allows for several missed reports without holding a real failure back for long.
+
+**The cost:** a missing source's last result could be out of date, so an email could occasionally list a check that has since recovered. That's better than silence.
+
+lucas42 agreed to this on [#341](https://github.com/lucas42/lucos_monitoring/issues/341#issuecomment-7964904191), which also tracks implementing it.
