@@ -78,7 +78,7 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 	is_dependency_suppressed_active_suppression_test() ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => <<"lucos_eolas">>},
 		FutureExpiry = erlang:system_time(second) + 600,
-		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = FutureExpiry}},
 		?assertEqual(true, is_dependency_suppressed(Check, "lucos_time", SuppressionMap)).
 
 	% is_dependency_suppressed: dependsOn system is in pending_verification (suppression lifted) → false
@@ -92,14 +92,14 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 	is_dependency_suppressed_self_reference_test() ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => <<"lucos_foo">>},
 		FutureExpiry = erlang:system_time(second) + 600,
-		SuppressionMap = #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}},
 		?assertEqual(false, is_dependency_suppressed(Check, "lucos_foo", SuppressionMap)).
 
 	% is_dependency_suppressed: suppression window has expired → false
 	is_dependency_suppressed_expired_test() ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => <<"lucos_eolas">>},
 		PastExpiry = erlang:system_time(second) - 1,
-		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = PastExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = PastExpiry}},
 		?assertEqual(false, is_dependency_suppressed(Check, "lucos_time", SuppressionMap)).
 
 	% find_dependent_systems: returns system IDs with checks declaring dependsOn TargetSystem
@@ -155,7 +155,7 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 	is_dependency_suppressed_list_one_suppressed_test() ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => [<<"lucos_a">>, <<"lucos_b">>]},
 		FutureExpiry = erlang:system_time(second) + 600,
-		SuppressionMap = #{"lucos_b" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_b" => #suppression_window{expiry_time = FutureExpiry}},
 		?assertEqual(true, is_dependency_suppressed(Check, "lucos_loganne", SuppressionMap)).
 
 	% is_dependency_suppressed: list shape, one listed system in pending_verification → false (suppression lifted for that element)
@@ -171,12 +171,12 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => [<<"lucos_loganne">>, <<"lucos_b">>]},
 		FutureExpiry = erlang:system_time(second) + 600,
 		% Self is "suppressed" too, but that element is ignored; lucos_b is not suppressed → false
-		SuppressionMap = #{"lucos_loganne" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_loganne" => #suppression_window{expiry_time = FutureExpiry}},
 		?assertEqual(false, is_dependency_suppressed(Check, "lucos_loganne", SuppressionMap)),
 		% Now suppress lucos_b — self is still ignored, but the other element triggers true
 		SuppressionMap2 = #{
-			"lucos_loganne" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}},
-			"lucos_b" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}
+			"lucos_loganne" => #suppression_window{expiry_time = FutureExpiry},
+			"lucos_b" => #suppression_window{expiry_time = FutureExpiry}
 		},
 		?assertEqual(true, is_dependency_suppressed(Check, "lucos_loganne", SuppressionMap2)).
 
@@ -187,8 +187,8 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 		PastExpiry = erlang:system_time(second) - 1,
 		FutureExpiry = erlang:system_time(second) + 600,
 		SuppressionMap = #{
-			"lucos_a" => #suppression_window{expiry_time = PastExpiry, pre_existing = #{}},
-			"lucos_b" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}
+			"lucos_a" => #suppression_window{expiry_time = PastExpiry},
+			"lucos_b" => #suppression_window{expiry_time = FutureExpiry}
 		},
 		?assertEqual(true, is_dependency_suppressed(Check, "lucos_loganne", SuppressionMap)).
 
@@ -196,7 +196,7 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 	is_dependency_suppressed_list_empty_test() ->
 		Check = #{<<"ok">> => false, <<"dependsOn">> => []},
 		FutureExpiry = erlang:system_time(second) + 600,
-		SuppressionMap = #{"lucos_a" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_a" => #suppression_window{expiry_time = FutureExpiry}},
 		?assertEqual(false, is_dependency_suppressed(Check, "lucos_loganne", SuppressionMap)).
 
 	% find_dependent_systems: target appears as one of several elements in a list-shaped dependsOn
@@ -239,7 +239,7 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 		RouterCheck = #{<<"ok">> => false, <<"dependsOn">> => [<<"lucos_router">>, <<"lucos_dns">>]},
 		FutureExpiry = erlang:system_time(second) + 600,
 		% Only lucos_router has an active suppression window; lucos_dns does not.
-		SuppressionMap = #{"lucos_router" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
+		SuppressionMap = #{"lucos_router" => #suppression_window{expiry_time = FutureExpiry}},
 		% Evaluating from lucos_router's own perspective — self-reference guard must skip
 		% lucos_router from the list, and lucos_dns is not in SuppressionMap → false.
 		?assertEqual(false, is_dependency_suppressed(RouterCheck, "lucos_router", SuppressionMap)).
