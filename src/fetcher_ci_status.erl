@@ -24,7 +24,7 @@ start(StatePid) ->
 		{"./config/ci-components-list.json", component},
 		{"./config/ci-scripts-list.json", script}
 	]]),
-	spawn(fun() -> loop(StatePid, Repos, none, erlang:monotonic_time(millisecond)) end).
+	spawn(fun() -> loop(StatePid, Repos, {none, []}, erlang:monotonic_time(millisecond)) end).
 
 % DefaultType is used when an entry has no explicit "type" field.
 readRepos(File, DefaultType) ->
@@ -42,40 +42,41 @@ repoHost(Repo) ->
 		Domain -> binary_to_list(Domain)
 	end.
 
-loop(StatePid, Repos, Token, Deadline) ->
+% Cache is {Token, Published}: the token to reuse, and the casts last sent for each repo.
+loop(StatePid, Repos, {_, Published} = Cache, Deadline) ->
 	timer:sleep(max(0, Deadline - erlang:monotonic_time(millisecond))),
-	NextToken = try
-		poll(StatePid, Repos, Token)
+	NextCache = try
+		poll(StatePid, Repos, Cache)
 	catch
 		ExceptionClass:Term:StackTrace ->
 			logger:error("ExceptionClass: ~p Term: ~p StackTrace: ~p", [ExceptionClass, Term, StackTrace]),
-			publishSource(StatePid, Repos, sourceCheck(false, <<"Unexpected error processing CI statuses; see logs">>)),
-			none
+			publishFailure(StatePid, Repos, "Unexpected error processing CI statuses; see logs", Published),
+			{none, Published}
 	end,
 	% If a poll overran, don't fire a burst to catch up.
-	loop(StatePid, Repos, NextToken, max(Deadline + ?PERIOD_MS, erlang:monotonic_time(millisecond))).
+	loop(StatePid, Repos, NextCache, max(Deadline + ?PERIOD_MS, erlang:monotonic_time(millisecond))).
 
-% One iteration. Returns the token to reuse next time, or none.
-poll(StatePid, Repos, Token) ->
+% One iteration. Returns the Cache for the next one.
+poll(StatePid, Repos, {Token, Published}) ->
 	case github_app:credentialsConfigured() of
 		false ->
 			publishSource(StatePid, Repos, sourceCheck(unknown, <<"GitHub App credentials not configured">>)),
-			none;
+			{none, Published};
 		true ->
 			case currentToken(Token, erlang:system_time(second)) of
 				{error, Reason} ->
-					publishFailure(StatePid, Repos, Reason),
-					none;
+					publishFailure(StatePid, Repos, Reason, Published),
+					{none, Published};
 				{ok, Auth, _} = Fresh ->
 					case queryBatches(Repos, Auth) of
 						{ok, Results} ->
-							publishResults(StatePid, Repos, Results),
+							NewPublished = publishResults(StatePid, Repos, Results),
 							publishSource(StatePid, Repos, sourceCheck(true, none)),
-							Fresh;
+							{Fresh, NewPublished};
 						{error, Reason} ->
-							publishFailure(StatePid, Repos, Reason),
+							publishFailure(StatePid, Repos, Reason, Published),
 							% Mint a new one next time, in case this one was the problem.
-							none
+							{none, Published}
 					end
 			end
 	end.
@@ -107,12 +108,12 @@ query(Repos, Auth) ->
 		{error, Reason} -> {error, Reason}
 	end.
 
-alias(Index) ->
+repoAlias(Index) ->
 	<<"r", (integer_to_binary(Index))/binary>>.
 
 % Generated aliases, because repo names like .github aren't valid GraphQL identifiers.
 buildQuery(Ids) ->
-	Fields = [[alias(Index), ": repository(owner: \"lucas42\", name: ", jiffy:encode(list_to_binary(Id)), ") { ...ci }\n"]
+	Fields = [[repoAlias(Index), ": repository(owner: \"lucas42\", name: ", jiffy:encode(list_to_binary(Id)), ") { ...ci }\n"]
 		|| {Index, Id} <- lists:enumerate(0, Ids)],
 	iolist_to_binary(["query {\n", Fields, "rateLimit { cost remaining }\n}\n",
 		"fragment ci on Repository {\n",
@@ -130,7 +131,7 @@ buildQuery(Ids) ->
 parseResponse(#{<<"data">> := Data} = Response, Count) when is_map(Data) ->
 	logger:debug("GitHub GraphQL rate limit: ~p", [maps:get(<<"rateLimit">>, Data, null)]),
 	Errored = [Alias || #{<<"path">> := [Alias | _]} <- maps:get(<<"errors">>, Response, [])],
-	Results = [case {lists:member(alias(Index), Errored), maps:get(alias(Index), Data, null)} of
+	Results = [case {lists:member(repoAlias(Index), Errored), maps:get(repoAlias(Index), Data, null)} of
 		{false, Repo} when is_map(Repo) -> Repo;
 		% The App has no contents permission, so private repos refuse to give their branch.
 		{true, #{<<"isPrivate">> := true} = Repo} -> Repo;
@@ -215,15 +216,24 @@ withOptional(_Key, Value, Map) when Value =:= none; Value =:= null ->
 withOptional(Key, Value, Map) ->
 	Map#{Key => Value}.
 
+% Returns the casts sent, for holding if the source later fails.
 publishResults(StatePid, Repos, Results) ->
 	Now = erlang:system_time(second),
-	lists:foreach(fun({{RepoId, Type, Host}, Result}) ->
-		ok = gen_server:cast(StatePid, {updateSystem, Host, RepoId, Type, circleci, repoChecks(RepoId, Result, Now), #{}})
-	end, lists:zip(Repos, Results)).
+	[begin
+		Cast = {updateSystem, Host, RepoId, Type, circleci, repoChecks(RepoId, Result, Now), #{}},
+		ok = gen_server:cast(StatePid, Cast),
+		Cast
+	end || {{RepoId, Type, Host}, Result} <- lists:zip(Repos, Results)].
 
 % The whole source is down: report it once, and leave each repo's last state in place.
-publishFailure(StatePid, Repos, Reason) ->
+% That state is re-sent, as a system which has just been unsuppressed makes no alert
+% decision until every one of its sources has reported.
+publishFailure(StatePid, Repos, Reason, Published) ->
 	logger:warning("Unable to read CI statuses: ~ts", [Reason]),
+	lists:foreach(fun({updateSystem, Host, RepoId, Type, circleci, Checks, Metrics}) ->
+		Held = maps:map(fun(_, Check) -> Check#{<<"held">> => true} end, Checks),
+		ok = gen_server:cast(StatePid, {updateSystem, Host, RepoId, Type, circleci, Held, Metrics})
+	end, Published),
 	publishSource(StatePid, Repos, sourceCheck(false, unicode:characters_to_binary(Reason))).
 
 % failThreshold absorbs a transient blip in reaching GitHub.
@@ -338,9 +348,9 @@ publishSource(StatePid, Repos, Checks) ->
 	test_repos() ->
 		[{"lucos_monitoring", system, "monitoring.l42.eu"}, {"lucos_foo", component, ""}].
 
-	source_down_sends_no_repo_updates_test() ->
+	source_down_before_any_success_sends_no_repo_updates_test() ->
 		casts(),
-		publishFailure(self(), test_repos(), "GitHub GraphQL returned HTTP 401"),
+		publishFailure(self(), test_repos(), "GitHub GraphQL returned HTTP 401", []),
 		?assertMatch([{updateSystem, "monitoring.l42.eu", "lucos_monitoring", system, ci_status,
 			#{<<"ci-status-source">> := #{<<"ok">> := false, <<"debug">> := <<"GitHub GraphQL returned HTTP 401">>}}, _}], casts()).
 
@@ -348,9 +358,56 @@ publishSource(StatePid, Repos, Checks) ->
 		os:unsetenv("GITHUB_APP_ID"),
 		os:unsetenv("GITHUB_APP_PEM"),
 		casts(),
-		?assertEqual(none, poll(self(), test_repos(), none)),
+		?assertEqual({none, []}, poll(self(), test_repos(), {none, []})),
 		?assertMatch([{updateSystem, _, "lucos_monitoring", system, ci_status,
 			#{<<"ci-status-source">> := #{<<"ok">> := unknown, <<"debug">> := <<"GitHub App credentials not configured">>}}, _}], casts()).
+
+	% Passes everything the fetcher has cast to the state server.
+	apply_casts(State) ->
+		lists:foldl(fun(Cast, Acc) ->
+			{noreply, Next} = monitoring_state_server:handle_cast(Cast, Acc),
+			Next
+		end, State, casts()).
+
+	info_update(State, Ok) ->
+		Checks = #{<<"fetch-info">> => #{<<"ok">> => Ok}},
+		{noreply, Next} = monitoring_state_server:handle_cast({updateSystem, "", "lucos_foo", component, info, Checks, #{}}, State),
+		Next.
+
+	% A state server which has had a healthy info and a CI result for lucos_foo.
+	seeded_state(Result) ->
+		casts(),
+		Self = self(),
+		Notifier = fun(Notification) -> Self ! {notified, Notification} end,
+		Published = publishResults(self(), [{"lucos_foo", component, ""}], [Result]),
+		{info_update(apply_casts({#{}, #{}, [Notifier], #{}, fun(_) -> ok end}), true), Published}.
+
+	% Whether an alert was sent for lucos_foo (as opposed to ci-status-source).
+	alerted() ->
+		receive
+			{notified, #{system := "lucos_foo"}} -> true;
+			{notified, _} -> alerted()
+		after 0 -> false
+		end.
+
+	unsuppressed_system_still_alerts_while_source_down_test() ->
+		{State, Published} = seeded_state((repo([], 60, []))#{<<"ci">> := null}),
+		{reply, ok, Suppressed} = monitoring_state_server:handle_call({suppress, "lucos_foo"}, from, State),
+		{reply, ok, Unsuppressed} = monitoring_state_server:handle_call({unsuppress, "lucos_foo"}, from, Suppressed),
+		publishFailure(self(), test_repos(), "down", Published),
+		info_update(apply_casts(Unsuppressed), false),
+		?assert(alerted()).
+
+	held_unknown_does_not_escalate_test() ->
+		{State, Published} = seeded_state(repo_error),
+		Final = lists:foldl(fun(_, Acc) ->
+			publishFailure(self(), test_repos(), "down", Published),
+			apply_casts(Acc)
+		end, State, lists:seq(1, 10)),
+		{SystemMap, _, _, _, _} = Final,
+		{system_state, _, _, _, Cache, _, _, _} = maps:get("lucos_foo", SystemMap),
+		?assertMatch(#{<<"ok">> := unknown, <<"consecutiveUnknownsCount">> := 1}, maps:get(<<"circleci">>, Cache)),
+		?assertNot(alerted()).
 
 	token_is_reused_until_close_to_expiry_test() ->
 		Token = {ok, fun() -> <<"t">> end, ?NOW + 3600},
