@@ -2,16 +2,17 @@
 % Reads the `ci/circleci:*` commit statuses on each repo's default branch HEAD,
 % with a few batched GitHub GraphQL queries per period.
 -export([start/1]).
--include_lib("eunit/include/eunit.hrl").
-
--define(PERIOD_MS, 60000).
 % The state server re-renders the dashboard for every update, and can't answer
 % requests until it's done, so updates are spread out to let requests in between.
+% Must come before including eunit.hrl, which itself defines TEST in every build.
 -ifdef(TEST).
 -define(UPDATE_GAP_MS, 0).
 -else.
 -define(UPDATE_GAP_MS, 500).
 -endif.
+-include_lib("eunit/include/eunit.hrl").
+
+-define(PERIOD_MS, 60000).
 % One query for every repo takes over half of GitHub's 10 second limit, and can 502.
 -define(BATCH_SIZE, 20).
 -define(TECH_DETAIL, <<"Checks the CircleCI commit statuses on the main branch, read from GitHub">>).
