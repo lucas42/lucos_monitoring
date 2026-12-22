@@ -1,5 +1,5 @@
 -module(check_normalisation).
--export([mergeSourceChecks/1, normaliseChecks/3, meaningfulChange/2, failingChecks/1]).
+-export([mergeSourceChecks/1, normaliseChecks/3, failingChecks/1]).
 
 % Alert-suppression chain: UnknownsGate → FailsGate.
 %
@@ -114,12 +114,6 @@ normaliseChecks(OldChecks, NewChecks, CountableKeys) ->
 	AfterUnknowns = replaceUnknowns(OldChecks, MergedChecks, maps:iterator(MergedChecks, reversed), CountableKeys),
 	applyFailThreshold(OldChecks, AfterUnknowns).
 
-% Decides whether the checks have changed in a meaningful way (ie ignore "unknown" states)
-meaningfulChange(OldChecks, NewChecks) ->
-	NewFailingChecks = failingChecks(NewChecks),
-	OldFailingChecks = failingChecks(OldChecks),
-	maps:keys(OldFailingChecks) /= maps:keys(NewFailingChecks).
-
 failingChecks(Checks) ->
 	maps:filter(fun(_, Check) ->
 		maps:get(<<"ok">>, Check, unknown) == false
@@ -143,12 +137,6 @@ failingChecks(Checks) ->
 		?assertEqual(#{<<"ci">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 5, <<"consecutiveFailsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 4}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
 		% fetch-info goes unknown while other checks are carried forward from old state
 		?assertEqual(#{<<"item-count">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 1}, <<"api-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true,  <<"consecutiveUnknownsCount">> => 1, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"item-count">> => #{<<"ok">> => false}, <<"api-check">> => #{<<"ok">> => true}, <<"fetch-info">> => #{<<"ok">> => true}}, #{<<"fetch-info">> => #{<<"ok">> => unknown}}, FetchInfoCountable)).
-
-	meaningfulChange_test() ->
-		?assertEqual(false, meaningfulChange(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}}, #{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}})),
-		?assertEqual(true, meaningfulChange(#{<<"ci">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 3}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}}, #{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}})),
-		?assertEqual(true, meaningfulChange(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0}}, #{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}})),
-		?assertEqual(true, meaningfulChange(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0}}, #{<<"ci">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 4}})).
 
 	mergeSourceChecks_test() ->
 		% Two disjoint sources produce a flat merged map

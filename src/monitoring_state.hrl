@@ -12,22 +12,18 @@
 	normalised_cache  = #{},
 	metrics           = #{},
 	source_timestamps = #{},
-	alerted           = false
+	% The checks the last email said were failing (check id => check). See ADR-0005.
+	emailed           = #{}
 }).
 
-% Active deploy-window entry in SuppressionMap.
+% The system is deploying, until expiry_time.
 -record(suppression_window, {
-	expiry_time,
-	pre_existing
+	expiry_time
 }).
 
-% Post-unsuppress entry in SuppressionMap: alert decision deferred until all
-% sources have reported fresh data.
-% pre_existing mirrors the field from #suppression_window: a per-Host map of
-% check-key sets captured at suppress-time.  Used in the post-deploy alert gate
-% to suppress re-alerts for failures that were already known before the deploy.
-% Defaults to #{} (no pre-existing baseline) for cascaded dependent-system entries.
+% The deploy has finished: nothing is decided until every source has reported,
+% or the deadline passes.
 -record(pending_verification, {
 	sources,
-	pre_existing = #{}
+	deadline = infinity
 }).

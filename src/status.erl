@@ -56,24 +56,19 @@ annotateCheckStatuses(NormalisedCache) ->
 % Computes the system-level status atom by walking the priority list from ADR-0001.
 % Per-check status must already be annotated (<<"status">> present in each check map).
 %
-% During an active suppression window, the system collapses to `suppressed` UNLESS
-% any pre-existing-failing check (snapshotted at suppress-time for this Host) is
-% still in the current failing set — in which case the system has a continuing
-% problem that must remain visible on the dashboard, and we fall through to
-% aggregateCheckStatuses to compute the honest status. This matches the
-% Loganne-side narrowing in state_change/6: the two surfaces stay consistent.
-computeSystemStatus(Host, SystemId, NormalisedCache, SuppressionMap) ->
+% During an active suppression window, the system shows as `suppressed` unless
+% something we've emailed about is still failing.
+computeSystemStatus(SystemId, NormalisedCache, Emailed, SuppressionMap) ->
 	Now = erlang:system_time(second),
 	case maps:get(SystemId, SuppressionMap, undefined) of
 		#pending_verification{} ->
 			pending_verification;
-		#suppression_window{expiry_time = ExpiryTime, pre_existing = PreExisting} when ExpiryTime > Now ->
-			HostPreExisting = maps:get(Host, PreExisting, sets:new([{version, 2}])),
-			CurrentFailingKeys = sets:from_list(maps:keys(maps:filter(fun(_, Check) ->
-				maps:get(<<"status">>, Check, unknown) =:= failing
-			end, NormalisedCache)), [{version, 2}]),
-			case sets:size(sets:intersection(HostPreExisting, CurrentFailingKeys)) > 0 of
-				true -> aggregateCheckStatuses(SystemId, NormalisedCache, SuppressionMap);
+		#suppression_window{expiry_time = ExpiryTime} when ExpiryTime > Now ->
+			EmailedStillFailing = lists:any(fun(Key) ->
+				maps:get(<<"status">>, maps:get(Key, NormalisedCache, #{}), unknown) =:= failing
+			end, maps:keys(Emailed)),
+			case EmailedStillFailing of
+				true -> failing;
 				false -> suppressed
 			end;
 		_ ->
@@ -107,17 +102,17 @@ aggregateCheckStatuses(SystemId, NormalisedCache, SuppressionMap) ->
 % Builds the full system list as returned by {fetch, all}.
 % Used by both {fetch, all} handler and the publish hook at each mutation site.
 build_system_list(SystemMap, SuppressionMap) ->
-	maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps}, Acc) ->
-		[buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, SuppressionMap, SourceTimestamps) | Acc]
+	maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps, emailed = Emailed}, Acc) ->
+		[buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Emailed, SuppressionMap, SourceTimestamps) | Acc]
 	end, [], SystemMap).
 
 % Builds the system output map returned by {fetch, all}.
 % Includes <<"host">> for view-layer URL construction (not in ADR spec but required for rendering).
 % SourceTimestamps is #{source_atom => unix_seconds} — used to compute freshness fields.
-buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, SuppressionMap, SourceTimestamps) ->
+buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Emailed, SuppressionMap, SourceTimestamps) ->
 	Checks = [buildCheckOutput(CheckId, Check) || {CheckId, Check} <- maps:to_list(NormalisedCache)],
 	MetricsList = [buildMetricOutput(MetricId, Metric) || {MetricId, Metric} <- maps:to_list(Metrics)],
-	SystemStatus = computeSystemStatus(Host, SystemId, NormalisedCache, SuppressionMap),
+	SystemStatus = computeSystemStatus(SystemId, NormalisedCache, Emailed, SuppressionMap),
 	{LastUpdated, OldestSourceTs} = computeFreshnessTimestamps(SourceTimestamps),
 	#{
 		<<"id">>               => list_to_binary(SystemId),
@@ -254,43 +249,43 @@ computePollStats(Timings) ->
 	% this state. Treating them as unknown would pull them to the top of the monitoring page
 	% as permanent noise. They should be healthy and sort to the bottom.
 	compute_system_status_no_checks_test() ->
-		?assertEqual(healthy, computeSystemStatus("host1", "lucos_foo", #{}, #{})).
+		?assertEqual(healthy, computeSystemStatus("lucos_foo", #{}, #{}, #{})).
 
 	% computeSystemStatus: all healthy checks → healthy
 	compute_system_status_healthy_test() ->
 		Cache = #{<<"a">> => #{<<"ok">> => true, <<"status">> => healthy, <<"statusText">> => <<"healthy">>}},
-		?assertEqual(healthy, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(healthy, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
 	% computeSystemStatus: any failing check → failing
 	compute_system_status_failing_test() ->
 		Cache = #{<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		?assertEqual(failing, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(failing, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
 	% computeSystemStatus: any unknown check → unknown
 	compute_system_status_unknown_test() ->
 		Cache = #{<<"a">> => #{<<"ok">> => unknown, <<"status">> => unknown, <<"statusText">> => <<"unknown">>}},
-		?assertEqual(unknown, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(unknown, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
 	% computeSystemStatus: any buffering check → buffering
 	compute_system_status_buffering_test() ->
 		Cache = #{<<"a">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1, <<"status">> => buffering, <<"statusText">> => <<"unknown (1)">>}},
-		?assertEqual(buffering, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(buffering, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
-	% computeSystemStatus: active suppression with no pre-existing failures → suppressed
+	% computeSystemStatus: active suppression with nothing emailed → suppressed
 	% (the failing check appeared during the deploy window, so it's appropriately hidden).
 	compute_system_status_suppressed_test() ->
 		FutureExpiry = erlang:system_time(second) + 600,
 		Cache = #{<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		?assertEqual(suppressed, computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}})).
+		?assertEqual(suppressed, computeSystemStatus("lucos_foo", Cache, #{}, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}})).
 
-	% computeSystemStatus: active suppression with a pre-existing failure still failing →
+	% computeSystemStatus: active suppression with an emailed failure still failing →
 	% falls through to aggregateCheckStatuses so the system remains visibly failing on
 	% the dashboard during the deploy window.
 	compute_system_status_active_window_pre_existing_failure_visible_test() ->
 		FutureExpiry = erlang:system_time(second) + 600,
 		Cache = #{<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		PreExisting = #{"host1" => sets:from_list([<<"a">>], [{version, 2}])},
-		?assertEqual(failing, computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = PreExisting}})).
+		Emailed = #{<<"a">> => #{}},
+		?assertEqual(failing, computeSystemStatus("lucos_foo", Cache, Emailed, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}})).
 
 	% computeSystemStatus: active suppression where the only currently-failing check is NOT in
 	% the pre-existing snapshot → still suppressed (this is exactly the "deploy churn" case
@@ -298,29 +293,29 @@ computePollStats(Timings) ->
 	compute_system_status_active_window_new_failure_only_test() ->
 		FutureExpiry = erlang:system_time(second) + 600,
 		Cache = #{<<"new-check">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		PreExisting = #{"host1" => sets:from_list([<<"some-other-check">>], [{version, 2}])},
-		?assertEqual(suppressed, computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = PreExisting}})).
+		Emailed = #{<<"some-other-check">> => #{}},
+		?assertEqual(suppressed, computeSystemStatus("lucos_foo", Cache, Emailed, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}})).
 
-	% computeSystemStatus: active suppression where pre-existing-failing has since recovered →
+	% computeSystemStatus: active suppression where the emailed failure has since recovered →
 	% suppressed (no continuing problem to surface).
 	compute_system_status_active_window_pre_existing_recovered_test() ->
 		FutureExpiry = erlang:system_time(second) + 600,
 		Cache = #{<<"a">> => #{<<"ok">> => true, <<"status">> => healthy, <<"statusText">> => <<"healthy">>}},
-		PreExisting = #{"host1" => sets:from_list([<<"a">>], [{version, 2}])},
-		?assertEqual(suppressed, computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = PreExisting}})).
+		Emailed = #{<<"a">> => #{}},
+		?assertEqual(suppressed, computeSystemStatus("lucos_foo", Cache, Emailed, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}})).
 
 	% computeSystemStatus: pending_verification → pending_verification
 	compute_system_status_pending_verification_test() ->
 		PendingSources = sets:from_list([info], [{version, 2}]),
 		Cache = #{<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		?assertEqual(pending_verification, computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #pending_verification{sources = PendingSources}})).
+		?assertEqual(pending_verification, computeSystemStatus("lucos_foo", Cache, #{}, #{"lucos_foo" => #pending_verification{sources = PendingSources}})).
 
 	% computeSystemStatus: failing check inside suppressed system (no pre-existing) — system
 	% is suppressed, check is still failing.
 	suppressed_system_check_status_honest_test() ->
 		FutureExpiry = erlang:system_time(second) + 600,
 		Cache = #{<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>}},
-		SystemStatus = computeSystemStatus("host1", "lucos_foo", Cache, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}}),
+		SystemStatus = computeSystemStatus("lucos_foo", Cache, #{}, #{"lucos_foo" => #suppression_window{expiry_time = FutureExpiry}}),
 		CheckStatus = maps:get(<<"status">>, maps:get(<<"a">>, Cache)),
 		?assertEqual(suppressed, SystemStatus),
 		?assertEqual(failing, CheckStatus).
@@ -334,8 +329,8 @@ computePollStats(Timings) ->
 			<<"status">> => failing,
 			<<"statusText">> => <<"failing">>
 		}},
-		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = FutureExpiry, pre_existing = #{}}},
-		?assertEqual(healthy, computeSystemStatus("host1", "lucos_time", Cache, SuppressionMap)).
+		SuppressionMap = #{"lucos_eolas" => #suppression_window{expiry_time = FutureExpiry}},
+		?assertEqual(healthy, computeSystemStatus("lucos_time", Cache, #{}, SuppressionMap)).
 
 	% failing takes priority over unknown (step 3 before step 4)
 	compute_system_status_priority_failing_over_unknown_test() ->
@@ -343,7 +338,7 @@ computePollStats(Timings) ->
 			<<"a">> => #{<<"ok">> => false, <<"status">> => failing, <<"statusText">> => <<"failing">>},
 			<<"b">> => #{<<"ok">> => unknown, <<"status">> => unknown, <<"statusText">> => <<"unknown">>}
 		},
-		?assertEqual(failing, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(failing, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
 	% unknown takes priority over buffering (step 4 before step 5)
 	compute_system_status_priority_unknown_over_buffering_test() ->
@@ -351,7 +346,7 @@ computePollStats(Timings) ->
 			<<"a">> => #{<<"ok">> => unknown, <<"status">> => unknown, <<"statusText">> => <<"unknown">>},
 			<<"b">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1, <<"status">> => buffering, <<"statusText">> => <<"unknown (1)">>}
 		},
-		?assertEqual(unknown, computeSystemStatus("host1", "lucos_foo", Cache, #{})).
+		?assertEqual(unknown, computeSystemStatus("lucos_foo", Cache, #{}, #{})).
 
 	% computePollStats: empty input → all zeros.
 	compute_poll_stats_empty_test() ->
@@ -399,7 +394,7 @@ computePollStats(Timings) ->
 	build_system_output_includes_freshness_fields_test() ->
 		Now = erlang:system_time(second),
 		SourceTimestamps = #{info => Now - 30, circleci => Now - 45},
-		Output = buildSystemOutput("host1.example.com", "lucos_foo", system, #{}, #{}, #{}, SourceTimestamps),
+		Output = buildSystemOutput("host1.example.com", "lucos_foo", system, #{}, #{}, #{}, #{}, SourceTimestamps),
 		?assert(maps:is_key(<<"last_updated">>, Output), "last_updated must be present"),
 		?assert(maps:is_key(<<"oldest_source_ts">>, Output), "oldest_source_ts must be present"),
 		?assertEqual(Now - 30, maps:get(<<"last_updated">>, Output), "last_updated must be the most recent timestamp"),
@@ -407,7 +402,7 @@ computePollStats(Timings) ->
 
 	% buildSystemOutput with no source timestamps produces {0, 0} freshness fields.
 	build_system_output_no_timestamps_test() ->
-		Output = buildSystemOutput("host1.example.com", "lucos_foo", system, #{}, #{}, #{}, #{}),
+		Output = buildSystemOutput("host1.example.com", "lucos_foo", system, #{}, #{}, #{}, #{}, #{}),
 		?assertEqual(0, maps:get(<<"last_updated">>, Output)),
 		?assertEqual(0, maps:get(<<"oldest_source_ts">>, Output)).
 -endif.
