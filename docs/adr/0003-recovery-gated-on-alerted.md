@@ -4,6 +4,7 @@
 - **Date**: 2026-05-30
 - **Issue**: [#264](https://github.com/lucas42/lucos_monitoring/issues/264)
 - **Supersedes**: the `prevFailing` recovery guard introduced for [#252](https://github.com/lucas42/lucos_monitoring/issues/252)
+- **Superseded by:** [ADR-0005](0005-email-when-the-last-email-is-out-of-date.md)
 
 ## Context
 
