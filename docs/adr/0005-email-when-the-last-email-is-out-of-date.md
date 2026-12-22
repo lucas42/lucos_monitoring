@@ -199,3 +199,36 @@ Every source normally reports about once a minute, so 5 minutes allows for sever
 **The cost:** a missing source's last result could be out of date, so an email could occasionally list a check that has since recovered. That's better than silence.
 
 lucas42 agreed to this on [#341](https://github.com/lucas42/lucos_monitoring/issues/341#issuecomment-7964904191), which also tracks implementing it.
+
+## Amendment (2026-12-22): emails that fail to send
+
+The Decision compares what's failing with what the last email said. It doesn't say what happens when that email couldn't be sent.
+
+**An email only counts as the last one if it was sent.** If sending fails, monitoring still remembers the one before. It tries again until what the reader was last told is true.
+
+- **Retries are 5 minutes apart for each system, and never stop** while there's something to say. Giving up would mean silence about a real failure.
+- **Each retry says what's true at that point**, not what the failed email said.
+- **An all-clear is treated the same as an alert.**
+- **The deploy rules apply to retries too.** A failure whose alert wasn't sent hasn't been emailed about, so a deploy can hide it.
+- **Only one email is being sent at a time for each system.** The next comparison waits for the result.
+- **An attempt that takes more than 2 minutes has failed**, and so has one that ends in anything other than success. The mail library can otherwise wait 20 minutes for a server that connects but doesn't answer.
+- **Loganne isn't affected by whether an email was sent.** It gets each event once, with no repeats for retries, so monitoring has to remember separately what it last told Loganne.
+
+There's no queue of unsent emails. The remembered list only changes when an email is sent, so the next results to arrive after the 5 minutes trigger the retry.
+
+| Situation | Email |
+|---|---|
+| An alert fails to send, and the system is still failing | The alert, within about 5 minutes of mail working again |
+| An alert fails to send, and the system recovers before a retry succeeds | None: the reader never heard about the problem |
+| An all-clear fails to send | "Everything OK", within about 5 minutes of mail working again |
+| An all-clear fails to send, and the same checks fail again before a retry succeeds | None: the last email is true again |
+| Several things change on a system while mail is down | One, if the last email is out of date when mail returns |
+
+**The costs:**
+
+- The same email can arrive twice, if the mail server accepts it but the connection drops before it says so.
+- A late email doesn't say that it's late. Loganne shows when the problem started.
+- If monitoring restarts while mail is down, an unsent all-clear is lost. Anything still failing is alerted again, as after any restart.
+- While mail is down, new failures only show on the dashboard and in Loganne. That's unchanged.
+
+lucas42 agreed to this on [#344](https://github.com/lucas42/lucos_monitoring/issues/344#issuecomment-7968070188), which also tracks implementing it. It depends on [#312](https://github.com/lucas42/lucos_monitoring/issues/312), which moves sending into its own process, where the result will be known.
