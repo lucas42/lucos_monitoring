@@ -156,9 +156,10 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 			% check state is unchanged would cause client-side age counters to drift
 			% until they falsely trigger the stale warning — even though the server
 			% is polling correctly and the data is fresh.
-			SystemList = status:build_system_list(NewSystemMap, NewSuppressionMap),
+			PrunedSuppressionMap = prune_recovered(System, NormalisedChecks, NewSuppressionMap),
+			SystemList = status:build_system_list(NewSystemMap, PrunedSuppressionMap),
 			Publish(SystemList),
-			{noreply, {NewSystemMap, NewSuppressionMap, Notifiers, PollTimings, Publish}};
+			{noreply, {NewSystemMap, PrunedSuppressionMap, Notifiers, PollTimings, Publish}};
 		{poll_timing, SystemId, DurationMs, IsOk} ->
 			BurstThreshold = 3,
 			BurstWindowMs = 30000,
@@ -238,9 +239,8 @@ handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, 
 					% Thread pre_existing from the closing suppression window so the
 					% post-deploy alert gate can compare against the suppress-time
 					% snapshot (checks already failing before the deploy are not
-					% re-alerted if the set is unchanged). Falls back to #{} for any
-					% non-window entry (e.g. a double-unsuppress), which treats all
-					% failures as new — correct conservative default.
+					% re-alerted if the set is unchanged). A double-unsuppress keeps the
+					% pending entry's earlier baseline.
 					{WindowPreExisting, DependentsPreExisting} = case maps:get(System, SuppressionMap) of
 						#suppression_window{pre_existing = PE, dependents_pre_existing = DPE} -> {PE, DPE};
 						#pending_verification{pre_existing = PE} -> {PE, #{}}
@@ -291,6 +291,16 @@ snapshot_failing(System, SystemMap) ->
 			#{Host => FailingKeys};
 		undefined -> #{}
 	end.
+
+% Drops recovered checks from the baselines held for System by its dependencies' windows, so failing again counts as new.
+prune_recovered(System, Checks, SuppressionMap) ->
+	StillFailing = sets:from_list(maps:keys(check_normalisation:failingChecks(Checks)), [{version, 2}]),
+	maps:map(fun
+		(_, #suppression_window{dependents_pre_existing = #{System := Baseline} = All} = Window) ->
+			Pruned = maps:map(fun(_Host, Keys) -> sets:intersection(Keys, StillFailing) end, Baseline),
+			Window#suppression_window{dependents_pre_existing = All#{System := Pruned}};
+		(_, Entry) -> Entry
+	end, SuppressionMap).
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
@@ -391,6 +401,22 @@ snapshot_failing(System, SystemMap) ->
 			verify_repos(Done, #{}),
 			?assertEqual(1, count_notifications(0))
 		end, [["lucos_router", "lucos_repos"], ["lucos_repos", "lucos_router"]]).
+
+	% Alerts sent when a baselined check recovers then fails again during the dependency's window.
+	alerts_after_flap_during_window(OtherChecks) ->
+		Stale = fun(Ok) -> OtherChecks#{<<"stale">> => #{<<"ok">> => Ok, <<"failThreshold">> => 1, <<"dependsOn">> => <<"lucos_dns">>}} end,
+		Before = verify_repos(cascade_fixture(true), Stale(false)),
+		Recovered = verify_repos(suppress_system("lucos_dns", Before), Stale(true)),
+		FailingAgain = verify_repos(Recovered, Stale(false)),
+		drain_notifications(),
+		verify_repos(unsuppress_system("lucos_dns", FailingAgain), #{}),
+		count_notifications(0).
+
+	cascade_check_failing_again_after_full_recovery_alerts_test() ->
+		?assertEqual(1, alerts_after_flap_during_window(#{})).
+
+	cascade_check_failing_again_while_another_stays_red_alerts_test() ->
+		?assertEqual(1, alerts_after_flap_during_window(#{<<"other">> => #{<<"ok">> => false, <<"failThreshold">> => 1}})).
 
 	% A second dependency deploy before verification keeps the first baseline.
 	cascade_keeps_earlier_baseline_test() ->
