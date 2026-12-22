@@ -21,8 +21,10 @@ render_page(Systems) ->
 % Renders the dashboard block (the <div id="checks"> element and its contents)
 % for a list of systems. Called by render_page/1 for the initial page load
 % and by stream_handler when pushing SSE updates to connected clients.
+% Systems with no checks are left out.
 render_dashboard_block(Systems) ->
-	"<div id=\"checks\">\n" ++ renderAll(Systems) ++ "\n</div>".
+	WithChecks = [S || S <- Systems, maps:get(<<"checks">>, S, []) =/= []],
+	"<div id=\"checks\">\n" ++ renderAll(WithChecks) ++ "\n</div>".
 
 
 formatStringFromInfo(Key, CheckInfo) ->
@@ -73,6 +75,7 @@ statusToCssClass(Status) -> atom_to_list(Status).
 typeToEmoji(system)    -> {"&#127961;&#65039;", "System"};     % 🏙️
 typeToEmoji(host)      -> {"&#128421;&#65039;", "Host"};       % 🖥️
 typeToEmoji(component) -> {"&#128451;&#65039;", "Component"};  % 🗃️
+typeToEmoji(script)    -> {"&#128220;", "Script"};           % 📜
 typeToEmoji(_)         -> {"&#10068;", "Unknown type"}.        % ❔
 
 % Returns a human-readable string for a duration in seconds.
@@ -367,6 +370,13 @@ renderAll(Systems) ->
 		?assert(string:str(Result, "<a href=") > 0),
 		?assert(string:str(Result, "https://example.com/path") > 0).
 
+	-define(FIXTURE_CHECK, #{<<"id">> => <<"ci">>, <<"status">> => healthy}).
+
+	render_dashboard_block_omits_system_without_checks_test() ->
+		Systems = [#{<<"host">> => <<"">>, <<"name">> => <<"lucos_empty">>, <<"status">> => healthy, <<"checks">> => [], <<"metrics">> => []}],
+		?assertEqual(0, string:str(render_dashboard_block(Systems), "lucos_empty")),
+		?assertEqual(0, string:str(render_dashboard_block(Systems), "lucos empty")).
+
 	render_dashboard_block_has_checks_div_test() ->
 		Systems = [],
 		Html = render_dashboard_block(Systems),
@@ -379,7 +389,7 @@ renderAll(Systems) ->
 			<<"name">> => <<"lucos_example">>,
 			<<"id">> => <<"lucos_example">>,
 			<<"status">> => healthy,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => []
 		}],
 		Html = render_dashboard_block(Systems),
@@ -395,7 +405,7 @@ renderAll(Systems) ->
 			<<"name">> => <<"lucos_component">>,
 			<<"id">> => <<"lucos_component">>,
 			<<"status">> => healthy,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => []
 		}],
 		Html = render_dashboard_block(Systems),
@@ -417,6 +427,11 @@ renderAll(Systems) ->
 		?assert(string:str(Emoji, "&#128451;") > 0, "component must use card file box emoji (U+1F5C3)"),
 		?assertEqual("Component", Label).
 
+	typeToEmoji_script_test() ->
+		{Emoji, Label} = typeToEmoji(script),
+		?assert(string:str(Emoji, "&#128220;") > 0, "script must use scroll emoji (U+1F4DC)"),
+		?assertEqual("Script", Label).
+
 	typeToEmoji_unknown_type_test() ->
 		{Emoji, Label} = typeToEmoji(not_a_real_type),
 		?assert(string:str(Emoji, "&#10068;") > 0, "unknown type must use question mark emoji (U+2754)"),
@@ -430,7 +445,7 @@ renderAll(Systems) ->
 			<<"id">> => <<"lucos_example">>,
 			<<"status">> => healthy,
 			<<"type">> => system,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => []
 		}],
 		Html = render_dashboard_block(Systems),
@@ -444,7 +459,7 @@ renderAll(Systems) ->
 			<<"name">> => <<"lucos_example">>,
 			<<"id">> => <<"lucos_example">>,
 			<<"status">> => healthy,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => []
 		}],
 		Html = render_dashboard_block(Systems),
@@ -520,7 +535,7 @@ renderAll(Systems) ->
 			<<"name">> => <<"lucos_example">>,
 			<<"id">> => <<"lucos_example">>,
 			<<"status">> => healthy,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => [],
 			<<"last_updated">> => Now - 30,
 			<<"oldest_source_ts">> => Now - 30
@@ -536,7 +551,7 @@ renderAll(Systems) ->
 			<<"name">> => <<"lucos_example">>,
 			<<"id">> => <<"lucos_example">>,
 			<<"status">> => healthy,
-			<<"checks">> => [],
+			<<"checks">> => [?FIXTURE_CHECK],
 			<<"metrics">> => [],
 			<<"last_updated">> => Now - 30,
 			<<"oldest_source_ts">> => Now - 26400
