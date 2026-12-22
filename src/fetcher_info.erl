@@ -73,8 +73,8 @@ runChecks(StatePid, Id, Type, Host) ->
 % infra noise, not a real service failure.  See ADR-0004.
 %
 % Use this helper for any synthetic check where the fetcher is the direct probe.
-% Do NOT use it for third-party probes (e.g. CircleCI) — see
-% make_third_party_probe_check/2 in fetcher_circleci.erl for that case.
+% Do NOT use it for third-party probes (e.g. CI status) — see
+% fetcher_ci_status.erl for that case.
 make_direct_probe_check(Check) ->
 	maps:merge(Check, #{
 		<<"failThreshold">> => 2,

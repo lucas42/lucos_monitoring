@@ -47,9 +47,10 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 			% source update — not checks carried forward from other sources. This prevents
 			% double-incrementing consecutiveUnknownsCount when two sources (e.g. circleci + info)
 			% update within the same monitoring cycle.
+			% A check marked as held is a repeat of an earlier result, not a new observation.
 			CountableKeys = maps:fold(fun(Key, Check, Acc) ->
 				case maps:get(<<"ok">>, Check, unknown) of
-					unknown -> sets:add_element(Key, Acc);
+					unknown when not is_map_key(<<"held">>, Check) -> sets:add_element(Key, Acc);
 					_ -> Acc
 				end
 			end, sets:new([{version, 2}]), SourceChecks),

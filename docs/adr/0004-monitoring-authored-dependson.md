@@ -35,7 +35,7 @@ The alternative would be every HTTP service declaring `dependsOn: ["lucos_router
 
 ### Scope: the two direct-probe checks only
 
-`make_direct_probe_check/1` is shared by `fetch-info` and `tls-certificate`, so the single stamp covers both — intended, since a router restart blips the TLS handshake as much as the HTTP GET. The `circleci` synthetic check hits CircleCI's API directly, not through our router or dns, so it carries no such dependency and is correctly unaffected.
+`make_direct_probe_check/1` is shared by `fetch-info` and `tls-certificate`, so the single stamp covers both — intended, since a router restart blips the TLS handshake as much as the HTTP GET. The `circleci` synthetic check reads GitHub's API directly, not through our router or dns, so it carries no such dependency and is correctly unaffected.
 
 ## Consequences
 

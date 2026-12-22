@@ -138,9 +138,10 @@ renderSystemChecks(SystemChecks) ->
 			StatusText = binary_to_list(maps:get(<<"statusText">>, Check, <<"unknown">>)),
 			Link = binary_to_list(maps:get(<<"link">>, Check, <<"">>)),
 			CheckClass = "check " ++ statusToCssClass(Status),
-			StatusHtml = case Link of
-				"" -> StatusText;
-				_ -> "<a href=\""++Link++"\" target=\"_blank\">"++StatusText++"</a>"
+			% Links can come from third parties (eg commit statuses), so only link to web URLs.
+			StatusHtml = case re:run(Link, "^https?://", [{capture, none}]) of
+				match -> "<a href=\""++htmlEscape(Link)++"\" target=\"_blank\">"++StatusText++"</a>";
+				nomatch -> StatusText
 			end,
 			CheckHtml = "
 				<tr class=\""++CheckClass++"\">
@@ -293,6 +294,16 @@ renderAll(Systems) ->
 
 	statusToCssClass_suppressed_test() ->
 		?assertEqual("suppressed", statusToCssClass(suppressed)).
+
+	render_link(Link) ->
+		renderSystemChecks([#{<<"id">> => <<"a">>, <<"status">> => healthy, <<"statusText">> => <<"healthy">>, <<"link">> => Link}]).
+
+	renderSystemChecks_escapes_link_test() ->
+		Html = render_link(<<"https://example.com/\"onmouseover=\"alert(1)">>),
+		?assert(string:str(Html, "href=\"https://example.com/&quot;onmouseover=&quot;alert(1)\"") > 0).
+
+	renderSystemChecks_only_links_web_urls_test() ->
+		?assertEqual(0, string:str(render_link(<<"javascript:alert(1)">>), "<a ")).
 
 	renderSystemChecks_order_test() ->
 		SystemChecks = [

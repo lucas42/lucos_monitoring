@@ -8,7 +8,7 @@
 % drives lucos_firewall's inbound allow-list — so "declared public" and "monitored"
 % are the same set by construction. The data is read from config/all-systems-list.json
 % (the FULL configy.l42.eu/systems list, curled at Docker build and shared with
-% fetcher_circleci), not /systems/http, because the systems most worth probing here
+% fetcher_ci_status), not /systems/http, because the systems most worth probing here
 % (dns, dns_secondary) have no http_port and so are absent from the HTTP-only list.
 %
 % For every system that declares a TCP public_port AND has a domain to connect to,
