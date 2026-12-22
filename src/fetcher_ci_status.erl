@@ -5,6 +5,13 @@
 -include_lib("eunit/include/eunit.hrl").
 
 -define(PERIOD_MS, 60000).
+% The state server re-renders the dashboard for every update, and can't answer
+% requests until it's done, so updates are spread out to let requests in between.
+-ifdef(TEST).
+-define(UPDATE_GAP_MS, 0).
+-else.
+-define(UPDATE_GAP_MS, 500).
+-endif.
 % One query for every repo takes over half of GitHub's 10 second limit, and can 502.
 -define(BATCH_SIZE, 20).
 -define(TECH_DETAIL, <<"Checks the CircleCI commit statuses on the main branch, read from GitHub">>).
@@ -221,7 +228,7 @@ publishResults(StatePid, Repos, Results) ->
 	Now = erlang:system_time(second),
 	[begin
 		Cast = {updateSystem, Host, RepoId, Type, circleci, repoChecks(RepoId, Result, Now), #{}},
-		ok = gen_server:cast(StatePid, Cast),
+		ok = castAndPause(StatePid, Cast),
 		Cast
 	end || {{RepoId, Type, Host}, Result} <- lists:zip(Repos, Results)].
 
@@ -232,9 +239,13 @@ publishFailure(StatePid, Repos, Reason, Published) ->
 	logger:warning("Unable to read CI statuses: ~ts", [Reason]),
 	lists:foreach(fun({updateSystem, Host, RepoId, Type, circleci, Checks, Metrics}) ->
 		Held = maps:map(fun(_, Check) -> Check#{<<"held">> => true} end, Checks),
-		ok = gen_server:cast(StatePid, {updateSystem, Host, RepoId, Type, circleci, Held, Metrics})
+		ok = castAndPause(StatePid, {updateSystem, Host, RepoId, Type, circleci, Held, Metrics})
 	end, Published),
 	publishSource(StatePid, Repos, sourceCheck(false, unicode:characters_to_binary(Reason))).
+
+castAndPause(StatePid, Cast) ->
+	ok = gen_server:cast(StatePid, Cast),
+	timer:sleep(?UPDATE_GAP_MS).
 
 % failThreshold absorbs a transient blip in reaching GitHub.
 sourceCheck(Ok, Debug) ->
