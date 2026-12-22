@@ -10,10 +10,12 @@ start(StatePid) ->
 	{ok, _} = application:ensure_all_started([ssl, inets]),
 	{ok, SystemsBody} = file:read_file("./config/all-systems-list.json"),
 	{ok, ComponentsBody} = file:read_file("./config/ci-components-list.json"),
-	% all-systems-list.json entries are systems; ci-components-list.json entries are components.
+	{ok, ScriptsBody} = file:read_file("./config/ci-scripts-list.json"),
+	% Each list's entries default to that list's type.
 	% DefaultType is the atom used when an entry has no explicit "type" field.
 	Repos = parseConfigyRepos(binary_to_list(SystemsBody), system) ++
-	        parseConfigyRepos(binary_to_list(ComponentsBody), component),
+	        parseConfigyRepos(binary_to_list(ComponentsBody), component) ++
+	        parseConfigyRepos(binary_to_list(ScriptsBody), script),
 	Count = length(Repos),
 	Now = erlang:monotonic_time(millisecond),
 	lists:foreach(fun({Index, {RepoId, Type, Host}}) ->
@@ -239,6 +241,10 @@ checkWorkflowStatuses(_Slug, Workflows, PipelineUrl, TechDetail) ->
 		% Components with no domain get an empty string host.
 		Body = "[{\"id\":\"lucos_comp\",\"domain\":null}]",
 		?assertEqual([{"lucos_comp", component, ""}], parseConfigyRepos(Body, component)).
+
+	parseConfigyRepos_default_type_script_test() ->
+		% Scripts have no domain at all.
+		?assertEqual([{"lucos_agent", script, ""}], parseConfigyRepos("[{\"id\":\"lucos_agent\"}]", script)).
 
 	parseConfigyRepos_explicit_type_overrides_default_test() ->
 		% When an entry has an explicit "type" field, it overrides DefaultType.
