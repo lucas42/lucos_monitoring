@@ -177,4 +177,4 @@ The existing tests don't cover rule 3 (no all-clear while a failure is hidden): 
 
 ## Deferred work
 
-The implementation will be a separate issue, raised once this decision is approved and linked here before this ADR merges.
+The implementation is tracked in [#341](https://github.com/lucas42/lucos_monitoring/issues/341).
