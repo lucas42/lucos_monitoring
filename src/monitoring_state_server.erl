@@ -40,18 +40,9 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				0 -> maps:without(maps:keys(OldSourceChecks), OldNormalisedCache);
 				_ -> OldNormalisedCache
 			end,
-			% Only count checks as "newly unknown" if they were included in the current
-			% source update — not checks carried forward from other sources. This prevents
-			% double-incrementing consecutiveUnknownsCount when two sources (e.g. circleci + info)
-			% update within the same monitoring cycle.
-			% A check marked as held is a repeat of an earlier result, not a new observation.
-			CountableKeys = maps:fold(fun(Key, Check, Acc) ->
-				case maps:get(<<"ok">>, Check, unknown) of
-					unknown when not is_map_key(<<"held">>, Check) -> sets:add_element(Key, Acc);
-					_ -> Acc
-				end
-			end, sets:new([{version, 2}]), SourceChecks),
-			NormalisedChecks = check_normalisation:normaliseChecks(PrunedOldCache, NewMergedChecks, CountableKeys),
+			% A check marked as held is a repeat of an earlier result, not a new reading.
+			ReadChecks = maps:filter(fun(_, Check) -> not is_map_key(<<"held">>, Check) end, SourceChecks),
+			NormalisedChecks = check_normalisation:normaliseChecks(PrunedOldCache, NewMergedChecks, ReadChecks),
 			% Only overwrite metrics when the source provides them; sources
 			% without metrics (e.g. circleci) pass #{} and should not wipe
 			% metrics previously stored by the info fetcher.
@@ -197,7 +188,7 @@ pending_verification(System, SystemMap) ->
 			<<"stale">> => #{<<"ok">> => false},
 			<<"fetch-info">> => #{<<"ok">> => true, <<"dependsOn">> => <<"lucos_dns">>}
 		},
-		Normalised = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, sets:new([{version, 2}]))),
+		Normalised = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks)),
 		SystemMap = #{
 			"lucos_dns" => #system_state{host="dns", system_type=system},
 			"lucos_repos" => #system_state{host="repos", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=Normalised, emailed=case Alerted of true -> #{<<"stale">> => #{<<"ok">> => false}}; false -> #{} end}
@@ -798,7 +789,7 @@ pending_verification(System, SystemMap) ->
 	%
 	% When circleci reports unknown, that check is merged into the shared view.  On the next
 	% poll, when info reports (even with no change), the circleci check is still present in the
-	% merged view as unknown.  Without the CountableKeys set, info's update would treat the
+	% merged view as unknown.  Without the ReadChecks map, info's update would treat the
 	% carried-forward circleci check as a "new" unknown and increment its counter a second time —
 	% reaching count=2 in one cycle instead of two, and potentially triggering a premature alert.
 	multiple_sources_same_cycle_no_double_increment_test() ->
@@ -828,6 +819,44 @@ pending_verification(System, SystemMap) ->
 		#system_state{normalised_cache = NormalisedAfterInfo} = maps:get("lucos_foo", SystemMap3),
 		% circleci count must still be 1, NOT 2 — info's update must not re-increment it
 		?assertEqual(1, maps:get(<<"consecutiveUnknownsCount">>, maps:get(<<"circleci">>, NormalisedAfterInfo, #{}), -1)).
+
+	% --- Thresholds count readings, not updates (#303) ---
+	% Applies updates in order to a healthy system, returning how many notifications each sent.
+	notifications_per_update(Updates) ->
+		drain_notifications(),
+		Healthy = [{info, #{<<"db">> => #{<<"ok">> => true}}}, {circleci, #{<<"circleci">> => #{<<"ok">> => true}}}, {ports, #{<<"port">> => #{<<"ok">> => true}}}],
+		Start = {#{}, #{}, [recording_notifier(self())], #{}, fun(_) -> ok end},
+		{Counts, _} = lists:mapfoldl(fun({Source, Checks}, State) ->
+			AllChecks = case Source of
+				info -> maps:merge(#{<<"fetch-info">> => #{<<"ok">> => true}}, Checks);
+				_ -> Checks
+			end,
+			{noreply, NewState} = handle_cast({updateSystem, "foo", "lucos_foo", system, Source, AllChecks, #{}}, State),
+			{count_notifications(0), NewState}
+		end, Start, Healthy ++ Updates),
+		lists:nthtail(length(Healthy), Counts).
+
+	db(Ok, FailThreshold) ->
+		{info, #{<<"db">> => #{<<"ok">> => Ok, <<"failThreshold">> => FailThreshold}}}.
+
+	other_sources() ->
+		[{circleci, #{<<"circleci">> => #{<<"ok">> => true}}}, {ports, #{<<"port">> => #{<<"ok">> => true}}}].
+
+	single_failure_below_threshold_never_alerts_test() ->
+		?assertEqual([0, 0, 0, 0], notifications_per_update([db(false, 2)] ++ other_sources() ++ [db(true, 2)])).
+
+	alerts_on_the_poll_which_reaches_the_threshold_test() ->
+		?assertEqual([0, 0, 0, 1], notifications_per_update([db(false, 2)] ++ other_sources() ++ [db(false, 2)])),
+		?assertEqual([0, 0, 0, 0, 0, 0, 1], notifications_per_update(
+			[db(false, 3)] ++ other_sources() ++ [db(false, 3)] ++ other_sources() ++ [db(false, 3)])).
+
+	no_threshold_alerts_on_first_failure_test() ->
+		?assertEqual([1, 0, 0], notifications_per_update([db(false, 1)] ++ other_sources())).
+
+	% The count survives a poll where /_info couldn't be read, rather than starting again.
+	unreadable_info_does_not_reset_count_test() ->
+		Unreadable = {info, #{<<"fetch-info">> => #{<<"ok">> => false, <<"failThreshold">> => 2}}},
+		?assertEqual([0, 0, 0, 0, 1], notifications_per_update([db(false, 2), Unreadable] ++ other_sources() ++ [db(false, 2)])).
 
 	% unsuppress cascades pending_verification to systems with checks depending on the unsuppressed system.
 	unsuppress_cascades_pending_verification_test() ->
@@ -938,7 +967,7 @@ pending_verification(System, SystemMap) ->
 		Self = self(),
 		PublishFun = fun(SystemList) -> Self ! {published, SystemList} end,
 		Checks = #{<<"fetch-info">> => #{<<"ok">> => true}},
-		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, sets:new([{version, 2}]))),
+		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks)),
 		ExistingState = {
 			#{"lucos_foo" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=ExistingAnnotated}},
 			#{},

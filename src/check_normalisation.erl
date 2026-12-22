@@ -3,7 +3,10 @@
 
 % Alert-suppression chain: UnknownsGate → FailsGate.
 %
-% UnknownsGate (replaceUnknowns/4): tracks consecutiveUnknownsCount.  When a check
+% Both gates count readings, not updates: a check which isn't in the current source update
+% keeps its previous result and counts (see normaliseChecks/3).
+%
+% UnknownsGate (replaceUnknown/3): tracks consecutiveUnknownsCount.  When a check
 %   reports ok: unknown for ≥?CONSECUTIVE_UNKNOWNS_THRESHOLD consecutive polls it
 %   flips to ok: false so the FailsGate can evaluate it.  Used by fetchers that probe
 %   a third-party service (e.g. CircleCI) — third-party unreachability says nothing
@@ -15,7 +18,7 @@
 %   which stamp failThreshold: 2 to absorb single-poll transient blips.
 %
 % The two gates chain: an unknown that persists long enough becomes a false (UnknownsGate),
-% which then goes through the FailsGate with the default threshold of 1.  A direct false
+% which the FailsGate then surfaces straight away, whatever its failThreshold.  A direct false
 % (e.g. a workflow failure from circleci) skips the UnknownsGate entirely and is only
 % subject to the FailsGate.
 -define(CONSECUTIVE_UNKNOWNS_THRESHOLD, 5).
@@ -40,39 +43,23 @@ mergeMissingInfoChecks(OldChecks, NewChecks) ->
 	end.
 
 % ── UnknownsGate ──────────────────────────────────────────────────────────────
-% Replaces any ok: unknown with the previously-known value until
+% Replaces ok: unknown with the previously-known value until
 % ?CONSECUTIVE_UNKNOWNS_THRESHOLD consecutive unknowns are seen, at which point ok
 % is flipped to false so the FailsGate (below) can evaluate it.
-%
-% CountableKeys is the set of check keys reported in the current source update.
-% Only those keys increment their consecutiveUnknownsCount — this prevents
-% double-counting when checks from one source are carried forward in the merged
-% view during another source's update.
-replaceUnknowns(OldChecks, NewChecks, Iterator, CountableKeys) ->
-	case maps:next(Iterator) of
-		{Key, NewCheck, NextIterator} ->
-			NormalisedCheck = case maps:get(<<"ok">>, NewCheck, unknown) of
-				unknown ->
-					OldCheck = maps:get(Key, OldChecks, #{<<"ok">> => unknown}),
-					OldCount = maps:get(<<"consecutiveUnknownsCount">>, OldCheck, 0),
-					NewCount = case sets:is_element(Key, CountableKeys) of
-						true -> OldCount + 1;  % This check was in the current source update
-						false -> OldCount  % Carried over from a previous source, don't re-increment
-					end,
-					IncrementedCheck = maps:put(<<"consecutiveUnknownsCount">>, NewCount, NewCheck),
-					case NewCount >= ?CONSECUTIVE_UNKNOWNS_THRESHOLD of
-						true ->
-							maps:put(<<"ok">>, false, IncrementedCheck);
-						false ->
-							logger:notice("Not sending alert for ~p as there has only been ~p recurring failures so far.", [Key, NewCount]),
-							maps:put(<<"ok">>, maps:get(<<"ok">>, OldCheck, unknown), IncrementedCheck)
-					end;
-				_ ->
-					maps:put(<<"consecutiveUnknownsCount">>, 0, NewCheck)
+replaceUnknown(Key, OldCheck, Check) ->
+	case maps:get(<<"ok">>, Check, unknown) of
+		unknown ->
+			Count = maps:get(<<"consecutiveUnknownsCount">>, OldCheck, 0) + 1,
+			Ok = case Count >= ?CONSECUTIVE_UNKNOWNS_THRESHOLD of
+				true ->
+					false;
+				false ->
+					logger:notice("Not sending alert for ~p as there has only been ~p recurring failures so far.", [Key, Count]),
+					maps:get(<<"ok">>, OldCheck, unknown)
 			end,
-			maps:put(Key, NormalisedCheck, replaceUnknowns(OldChecks, NewChecks, NextIterator, CountableKeys));
-		none ->
-			maps:new()
+			Check#{<<"ok">> => Ok, <<"consecutiveUnknownsCount">> => Count};
+		_ ->
+			Check#{<<"consecutiveUnknownsCount">> => 0}
 	end.
 
 % ── FailsGate ─────────────────────────────────────────────────────────────────
@@ -81,38 +68,32 @@ replaceUnknowns(OldChecks, NewChecks, Iterator, CountableKeys) ->
 % (fetch-info, tls-certificate) stamp failThreshold: 2 to absorb single-poll
 % transient blips during deploys or container restarts.
 % consecutiveFailsCount resets to 0 on recovery.
-applyFailThreshold(OldChecks, NewChecks) ->
-	maps:map(fun(Key, NewCheck) ->
-		case maps:get(<<"ok">>, NewCheck, unknown) of
-			false ->
-				FailThreshold = maps:get(<<"failThreshold">>, NewCheck, 1),
-				OldCheck = maps:get(Key, OldChecks, #{}),
-				OldFailCount = maps:get(<<"consecutiveFailsCount">>, OldCheck, 0),
-				NewFailCount = OldFailCount + 1,
-				CheckWithCount = maps:put(<<"consecutiveFailsCount">>, NewFailCount, NewCheck),
-				case NewFailCount < FailThreshold of
-					true ->
-						% Not yet at threshold — hold the previous ok value
-						OldOk = maps:get(<<"ok">>, OldCheck, unknown),
-						maps:put(<<"ok">>, OldOk, CheckWithCount);
-					false ->
-						CheckWithCount
-				end;
-			_ ->
-				% Healthy or unknown — reset the failure counter
-				maps:put(<<"consecutiveFailsCount">>, 0, NewCheck)
-		end
-	end, NewChecks).
+applyFailThreshold(OldCheck, #{<<"ok">> := false, <<"consecutiveUnknownsCount">> := UnknownsCount} = Check) ->
+	Count = maps:get(<<"consecutiveFailsCount">>, OldCheck, 0) + 1,
+	% Enough unknowns in a row have already waited in the UnknownsGate.
+	Surface = Count >= maps:get(<<"failThreshold">>, Check, 1) orelse UnknownsCount >= ?CONSECUTIVE_UNKNOWNS_THRESHOLD,
+	Ok = case Surface of
+		true -> false;
+		false -> maps:get(<<"ok">>, OldCheck, unknown)
+	end,
+	Check#{<<"ok">> => Ok, <<"consecutiveFailsCount">> => Count};
+applyFailThreshold(_OldCheck, Check) ->
+	% Healthy or unknown — reset the failure counter
+	Check#{<<"consecutiveFailsCount">> => 0}.
 
 % Reduces monitoring flapiness by running both alert-suppression gates in sequence.
-% CountableKeys is the set of check keys from the current source update that are
-% reporting unknown — only those may increment consecutiveUnknownsCount, preventing
-% double-counting when checks from one source are carried forward during another
-% source's update.
-normaliseChecks(OldChecks, NewChecks, CountableKeys) ->
-	MergedChecks = mergeMissingInfoChecks(OldChecks, NewChecks),
-	AfterUnknowns = replaceUnknowns(OldChecks, MergedChecks, maps:iterator(MergedChecks, reversed), CountableKeys),
-	applyFailThreshold(OldChecks, AfterUnknowns).
+% ReadChecks holds the checks which were actually read in the current source update.
+% Any other check is carried forward from another source, so its previous result stands.
+normaliseChecks(OldChecks, NewChecks, ReadChecks) ->
+	maps:map(fun(Key, NewCheck) ->
+		case OldChecks of
+			#{Key := OldCheck} when not is_map_key(Key, ReadChecks) ->
+				OldCheck;
+			_ ->
+				OldCheck = maps:get(Key, OldChecks, #{}),
+				applyFailThreshold(OldCheck, replaceUnknown(Key, OldCheck, NewCheck))
+		end
+	end, mergeMissingInfoChecks(OldChecks, NewChecks)).
 
 failingChecks(Checks) ->
 	maps:filter(fun(_, Check) ->
@@ -123,20 +104,20 @@ failingChecks(Checks) ->
 	-include_lib("eunit/include/eunit.hrl").
 
 	nomaliseChecks_test() ->
-		CiCountable = sets:from_list([<<"ci">>], [{version, 2}]),
-		FetchInfoCountable = sets:from_list([<<"fetch-info">>], [{version, 2}]),
+		BothRead = #{<<"ci">> => #{}, <<"fetch-info">> => #{}},
+		FetchInfoRead = #{<<"fetch-info">> => #{}},
 		% Single unknown check: ci goes from ok to unknown (count 0→1, ok held as true)
-		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
+		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, BothRead)),
 		% Second consecutive unknown for ci (count 1→2, ok still held as true)
-		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
+		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, BothRead)),
 		% Third consecutive unknown for ci (count 2→3, ok still held as true — below the threshold of 5)
-		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 3, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
+		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 3, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 2}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, BothRead)),
 		% Fourth consecutive unknown for ci (count 3→4, ok still held as true — one below the threshold)
-		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 4, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 3}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
+		?assertEqual(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 4, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 3}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, BothRead)),
 		% Fifth consecutive unknown for ci (count 4→5, hits ?CONSECUTIVE_UNKNOWNS_THRESHOLD, ok flips to false and alerts)
-		?assertEqual(#{<<"ci">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 5, <<"consecutiveFailsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 4}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, CiCountable)),
+		?assertEqual(#{<<"ci">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 5, <<"consecutiveFailsCount">> => 1}, <<"fetch-info">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"ci">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 4}}, #{<<"ci">> => #{<<"ok">> => unknown}, <<"fetch-info">> => #{<<"ok">> => true}}, BothRead)),
 		% fetch-info goes unknown while other checks are carried forward from old state
-		?assertEqual(#{<<"item-count">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 1}, <<"api-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true,  <<"consecutiveUnknownsCount">> => 1, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"item-count">> => #{<<"ok">> => false}, <<"api-check">> => #{<<"ok">> => true}, <<"fetch-info">> => #{<<"ok">> => true}}, #{<<"fetch-info">> => #{<<"ok">> => unknown}}, FetchInfoCountable)).
+		?assertEqual(#{<<"item-count">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 1}, <<"api-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true,  <<"consecutiveUnknownsCount">> => 1, <<"consecutiveFailsCount">> => 0}}, normaliseChecks(#{<<"item-count">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 1}, <<"api-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}, <<"fetch-info">> => #{<<"ok">> => true}}, #{<<"fetch-info">> => #{<<"ok">> => unknown}}, FetchInfoRead)).
 
 	mergeSourceChecks_test() ->
 		% Two disjoint sources produce a flat merged map
@@ -158,8 +139,7 @@ failingChecks(Checks) ->
 	failThreshold_default_alerts_immediately_test() ->
 		OldChecks = #{<<"db-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}},
 		NewChecks = #{<<"db-check">> => #{<<"ok">> => false}},
-		% db-check is false (not unknown), so CountableKeys is empty
-		Result = normaliseChecks(OldChecks, NewChecks, sets:new([{version, 2}])),
+		Result = normaliseChecks(OldChecks, NewChecks, NewChecks),
 		?assertEqual(false, maps:get(<<"ok">>, maps:get(<<"db-check">>, Result))),
 		?assertEqual(1, maps:get(<<"consecutiveFailsCount">>, maps:get(<<"db-check">>, Result))).
 
@@ -167,19 +147,17 @@ failingChecks(Checks) ->
 	% On the third consecutive failure, ok flips to false.
 	failThreshold_holds_until_threshold_test() ->
 		NewChecks = #{<<"db-check">> => #{<<"ok">> => false, <<"failThreshold">> => 3}},
-		% db-check is false (not unknown), so CountableKeys is empty
-		EmptyCountable = sets:new([{version, 2}]),
 		% First failure — consecutiveFailsCount goes to 1, ok stays true (held from old)
 		OldChecks1 = #{<<"db-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 0}},
-		Result1 = normaliseChecks(OldChecks1, NewChecks, EmptyCountable),
+		Result1 = normaliseChecks(OldChecks1, NewChecks, NewChecks),
 		?assertEqual(true, maps:get(<<"ok">>, maps:get(<<"db-check">>, Result1))),
 		?assertEqual(1, maps:get(<<"consecutiveFailsCount">>, maps:get(<<"db-check">>, Result1))),
 		% Second failure — consecutiveFailsCount goes to 2, still held
-		Result2 = normaliseChecks(Result1, NewChecks, EmptyCountable),
+		Result2 = normaliseChecks(Result1, NewChecks, NewChecks),
 		?assertEqual(true, maps:get(<<"ok">>, maps:get(<<"db-check">>, Result2))),
 		?assertEqual(2, maps:get(<<"consecutiveFailsCount">>, maps:get(<<"db-check">>, Result2))),
 		% Third failure — consecutiveFailsCount goes to 3, now ok flips to false
-		Result3 = normaliseChecks(Result2, NewChecks, EmptyCountable),
+		Result3 = normaliseChecks(Result2, NewChecks, NewChecks),
 		?assertEqual(false, maps:get(<<"ok">>, maps:get(<<"db-check">>, Result3))),
 		?assertEqual(3, maps:get(<<"consecutiveFailsCount">>, maps:get(<<"db-check">>, Result3))).
 
@@ -187,8 +165,16 @@ failingChecks(Checks) ->
 	failThreshold_recovery_resets_count_test() ->
 		OldChecks = #{<<"db-check">> => #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 2, <<"failThreshold">> => 3}},
 		NewChecks = #{<<"db-check">> => #{<<"ok">> => true, <<"failThreshold">> => 3}},
-		% db-check is true (not unknown), so CountableKeys is empty
-		Result = normaliseChecks(OldChecks, NewChecks, sets:new([{version, 2}])),
+		Result = normaliseChecks(OldChecks, NewChecks, NewChecks),
 		?assertEqual(true, maps:get(<<"ok">>, maps:get(<<"db-check">>, Result))),
 		?assertEqual(0, maps:get(<<"consecutiveFailsCount">>, maps:get(<<"db-check">>, Result))).
+
+	% Five unreadable results surface on the fifth, even if the check also has a failThreshold.
+	unknowns_do_not_wait_for_failThreshold_too_test() ->
+		Unreadable = #{<<"tls-certificate">> => #{<<"ok">> => unknown, <<"failThreshold">> => 2}},
+		{Oks, _} = lists:mapfoldl(fun(_, Old) ->
+			Result = normaliseChecks(Old, Unreadable, Unreadable),
+			{maps:get(<<"ok">>, maps:get(<<"tls-certificate">>, Result)), Result}
+		end, #{<<"tls-certificate">> => #{<<"ok">> => true}}, lists:seq(1, 6)),
+		?assertEqual([true, true, true, true, false, false], Oks).
 -endif.
