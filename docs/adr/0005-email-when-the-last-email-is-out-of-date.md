@@ -199,3 +199,54 @@ Every source normally reports about once a minute, so 5 minutes allows for sever
 **The cost:** a missing source's last result could be out of date, so an email could occasionally list a check that has since recovered. That's better than silence.
 
 lucas42 agreed to this on [#341](https://github.com/lucas42/lucos_monitoring/issues/341#issuecomment-7964904191), which also tracks implementing it.
+
+## Amendment (2026-12-22): emails that fail to send
+
+The Decision compares what's failing with what the last email said. It doesn't say what happens when that email couldn't be sent.
+
+**An email only counts as the last one if it was sent.** What happens after a failure depends on whether the email could have arrived anyway:
+
+- **It definitely wasn't sent**, because the mail server refused it or couldn't be reached. Monitoring still remembers the email before, and tries again until what the reader was last told is true.
+- **It might have been sent**, because the connection dropped or the server didn't answer. Monitoring no longer knows what the reader was last told, so its next email says whatever is true by then, even if that's "Everything OK". This lasts until an email is sent successfully, even if later attempts definitely fail.
+
+These rules apply to both:
+
+- **Retries are 5 minutes apart for each system, and never stop** while there's something to say. Giving up would mean silence about a real failure.
+- **Each retry says what's true at that point**, not what the failed email said.
+- **An all-clear is treated the same as an alert.**
+- **The deploy rules apply to retries too.** A failure whose alert wasn't sent, or might not have been, doesn't count as emailed about, so a deploy can hide it.
+- **Only one email is being sent at a time for each system.** The next comparison waits for the result.
+- **An attempt that takes more than 2 minutes has failed**, and so has one that ends in anything other than success. Unless it's clear that the email wasn't sent, it might have been. The mail library can otherwise wait 20 minutes for a server that connects but doesn't answer.
+- **Loganne isn't affected by whether an email was sent.** It gets each event once, with no repeats for retries, so monitoring has to remember separately what it last told Loganne.
+
+There's no queue of unsent emails. The next results to arrive after the 5 minutes trigger the retry.
+
+When an email definitely wasn't sent:
+
+| Situation | Email |
+|---|---|
+| An alert fails to send, and the system is still failing | The alert, within about 5 minutes of mail working again |
+| An alert fails to send, and the system recovers before a retry succeeds | None: the reader never heard about the problem |
+| An all-clear fails to send | "Everything OK", within about 5 minutes of mail working again |
+| An all-clear fails to send, and the same checks fail again before a retry succeeds | None: the last email is true again |
+| Several things change on a system while mail is down | One, if the last email is out of date when mail returns |
+
+When an email might have been sent, there's always one more, saying what's true by then. Without that, a failure could go unreported:
+
+| What happens on `lucos_photos` | Last email that arrived |
+|---|---|
+| `db-reachable` fails | "1 failing check: db-reachable" |
+| It recovers. The all-clear arrives, but the connection drops before the mail server confirms it | "Everything OK" |
+| It fails again before the retry | "Everything OK", which is now wrong |
+| The retry is due | "1 failing check: db-reachable" |
+
+If monitoring had still remembered the first email, it would have thought that was true again and sent nothing.
+
+**The costs:**
+
+- When an email might have been sent, the next one can repeat it, or say "Everything OK" about a problem the reader never heard of.
+- A late email doesn't say that it's late. Loganne shows when the problem started.
+- If monitoring restarts while mail is down, an unsent all-clear is lost. Anything still failing is alerted again, as after any restart.
+- While mail is down, new failures only show on the dashboard and in Loganne. That's unchanged.
+
+lucas42 agreed to this on [#344](https://github.com/lucas42/lucos_monitoring/issues/344#issuecomment-7968070188), and to the handling of emails that might have been sent [in a later comment](https://github.com/lucas42/lucos_monitoring/issues/344#issuecomment-7968562832). That issue also tracks implementing it, which depends on [#312](https://github.com/lucas42/lucos_monitoring/issues/312), which moves sending into its own process, where the result will be known.
