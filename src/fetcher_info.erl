@@ -3,6 +3,8 @@
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("public_key/include/public_key.hrl").
 
+-define(INFO_TIMEOUT_MS, 1000).
+
 start(StatePid) ->
 	{ok, _} = application:ensure_all_started([ssl, inets]),
 	{ok, SystemsBody} = file:read_file("./config/info-systems-list.json"),
@@ -202,8 +204,8 @@ parseError(Error) ->
 			% Transient: remote closed the connection (e.g. mid-stream during a container restart).
 			% Treated as unknown rather than false so flap-suppression can absorb brief blips.
 			{unknown, "Socket closed remotely"};
-		timeout ->
-			{unknown, "HTTP Request timed out"};
+		{timeout, URL, ElapsedMs} ->
+			{unknown, lists:flatten(io_lib:format("HTTP request to ~s gave up after ~.1fs (limit ~Bs)", [URL, ElapsedMs / 1000, ?INFO_TIMEOUT_MS div 1000]))};
 		_ ->
 			logger:warning("Unknown error handled: ~p", [Error]),
 			{false, "An unknown error occured: "++lists:flatten(io_lib:format("~p",[Error]))}
@@ -235,7 +237,8 @@ parseConnectionError(Host, Port, IpVersion, ErrorType) ->
 fetchInfo(Host) ->
 	InfoURL = "https://" ++ Host ++ "/_info",
 	TechDetail = list_to_binary("Makes HTTP request to "++InfoURL++""),
-	case httpc:request(get, {InfoURL, [{"User-Agent", os:getenv("SYSTEM", "")}]}, [{timeout, timer:seconds(1)},{ssl,[{verify, verify_peer},{cacerts, public_key:cacerts_get()}]}], [{socket_opts, [{ipfamily, inet6fb4}]}]) of
+	StartTime = erlang:monotonic_time(millisecond),
+	case httpc:request(get, {InfoURL, [{"User-Agent", os:getenv("SYSTEM", "")}]}, [{timeout, ?INFO_TIMEOUT_MS},{ssl,[{verify, verify_peer},{cacerts, public_key:cacerts_get()}]}], [{socket_opts, [{ipfamily, inet6fb4}]}]) of
 		{ok, {{_Version, 200, _ReasonPhrase}, _Headers, Body}} ->
 			try
 				{System, Checks, Metrics} = parseInfo(Body),
@@ -261,7 +264,11 @@ fetchInfo(Host) ->
 			},
 			{InfoCheck, unknown, #{}, #{}};
 		{error, Error} ->
-			{Ok, Debug} = parseError(Error),
+			Detail = case Error of
+				timeout -> {timeout, InfoURL, erlang:monotonic_time(millisecond) - StartTime};
+				_ -> Error
+			end,
+			{Ok, Debug} = parseError(Detail),
 			InfoCheck = #{
 				<<"ok">> => Ok,
 				<<"techDetail">> => TechDetail,
@@ -379,7 +386,20 @@ fetchInfo(Host) ->
 		% The remote end closed the socket unexpectedly — reclassified as unknown (transient)
 		?assertEqual({unknown, "Socket closed remotely"}, parseError(socket_closed_remotely)),
 		% The overall HTTP request timed out at the httpc level (distinct from connection-level timeout)
-		?assertEqual({unknown, "HTTP Request timed out"}, parseError(timeout)).
+		?assertEqual({unknown, "HTTP request to https://example.l42.eu/_info gave up after 1.1s (limit 1s)"}, parseError({timeout, "https://example.l42.eu/_info", 1070})).
+
+	% A server which accepts the connection but never answers.
+	fetchInfo_timeout_test_() ->
+		{timeout, 10, fun() ->
+			{ok, _} = application:ensure_all_started([ssl, inets]),
+			{ok, Listen} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
+			{ok, Port} = inet:port(Listen),
+			Host = "127.0.0.1:" ++ integer_to_list(Port),
+			{Check, unknown, _, _} = fetchInfo(Host),
+			gen_tcp:close(Listen),
+			?assertEqual(unknown, maps:get(<<"ok">>, Check)),
+			?assertMatch({match, _}, re:run(maps:get(<<"debug">>, Check), "^HTTP request to https://" ++ Host ++ "/_info gave up after 1\\.[0-9]s \\(limit 1s\\)$"))
+		end}.
 
 	parseError_ipv4_test() ->
 		% DNS lookup failure over IPv4
