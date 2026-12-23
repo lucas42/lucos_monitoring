@@ -8,14 +8,9 @@ start() ->
 	register(stream_handler, Pid),
 	Pid.
 
-% Returns a fun that, when called with a system list, renders the dashboard block
-% and fans it out to all connected SSE clients.
-% Intended to be injected into monitoring_state_server as the publish hook.
+% Publish hook for monitoring_state_server. Sends data, not HTML: rendering happens in loop/1.
 make_publish_fun() ->
-	fun(SystemList) ->
-		Html = view:render_dashboard_block(SystemList),
-		stream_handler ! {publish, Html}
-	end.
+	fun(SystemList) -> stream_handler ! {publish, SystemList} end.
 
 % Called from server.erl after sending SSE response headers.
 % Registers the calling process as a subscriber, then enters a receive loop
@@ -50,17 +45,31 @@ subscriber_loop(Socket) ->
 	end.
 
 % The stream handler process loop. Maintains a list of subscriber PIDs.
-% On publish, fans out the HTML to all live subscribers.
+% On publish, renders only the newest queued system list, and only if a subscriber is alive.
 loop(Clients) ->
 	receive
 		{subscribe, Pid} ->
 			loop([Pid | Clients]);
 		{unsubscribe, Pid} ->
 			loop(lists:delete(Pid, Clients));
-		{publish, Html} ->
+		{publish, SystemList} ->
+			Latest = drain_publishes(SystemList),
 			AliveClients = [Pid || Pid <- Clients, is_process_alive(Pid)],
-			lists:foreach(fun(Pid) -> Pid ! {sse_event, Html} end, AliveClients),
+			case AliveClients of
+				[] -> ok;
+				_ ->
+					Html = view:render_dashboard_block(Latest),
+					lists:foreach(fun(Pid) -> Pid ! {sse_event, Html} end, AliveClients)
+			end,
 			loop(AliveClients)
+	end.
+
+% Discards superseded publishes already in the mailbox, returning the newest.
+drain_publishes(Latest) ->
+	receive
+		{publish, Newer} -> drain_publishes(Newer)
+	after 0 ->
+		Latest
 	end.
 
 % Formats an HTML fragment as an SSE data event.
@@ -84,5 +93,39 @@ format_sse_data(Html) ->
 	format_sse_data_empty_test() ->
 		Result = format_sse_data(""),
 		?assertEqual("data: \n\n", Result).
+
+	% Queues every message before the loop starts, so coalescing is deterministic.
+	run_loop_with_queued(Messages) ->
+		Pid = spawn(fun() -> receive go -> loop([]) end end),
+		lists:foreach(fun(Message) -> Pid ! Message end, Messages),
+		Pid ! go,
+		Pid.
+
+	receive_events() ->
+		receive
+			{sse_event, Html} -> [Html | receive_events()]
+		after 200 ->
+			[]
+		end.
+
+	publish_without_subscriber_does_not_render_test() ->
+		% Rendering a non-list would crash the loop
+		Pid = run_loop_with_queued([{publish, not_a_system_list}]),
+		timer:sleep(50),
+		?assert(is_process_alive(Pid)),
+		exit(Pid, kill).
+
+	publish_burst_renders_only_latest_test() ->
+		Latest = [],
+		Pid = run_loop_with_queued([{subscribe, self()}, {publish, not_a_system_list}, {publish, Latest}]),
+		?assertEqual([view:render_dashboard_block(Latest)], receive_events()),
+		exit(Pid, kill).
+
+	publish_after_burst_is_still_sent_test() ->
+		Pid = run_loop_with_queued([{subscribe, self()}, {publish, []}]),
+		?assertEqual(1, length(receive_events())),
+		Pid ! {publish, []},
+		?assertEqual(1, length(receive_events())),
+		exit(Pid, kill).
 
 -endif.
