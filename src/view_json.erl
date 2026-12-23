@@ -23,24 +23,29 @@ encodeStatus(Systems) ->
 			},
 			{SystemId, SystemJson}
 		end, Systems)),
-	% Summary counts: healthy, failing, anything else (unknown/buffering/suppressed/pending) → unknown
-	{TotalSystems, HealthyCount, FailingCount, UnknownCount} = lists:foldl(
-		fun (System, {Total, Healthy, Failing, Unknown}) ->
+	% Summary counts: healthy, failing, buffering, anything else (unknown/suppressed/pending) → unknown
+	{TotalSystems, HealthyCount, FailingCount, BufferingCount, UnknownCount} = lists:foldl(
+		fun (System, {Total, Healthy, Failing, Buffering, Unknown}) ->
 			case maps:get(<<"status">>, System) of
-				healthy -> {Total + 1, Healthy + 1, Failing, Unknown};
-				failing -> {Total + 1, Healthy, Failing + 1, Unknown};
-				_       -> {Total + 1, Healthy, Failing, Unknown + 1}
+				healthy   -> {Total + 1, Healthy + 1, Failing, Buffering, Unknown};
+				failing   -> {Total + 1, Healthy, Failing + 1, Buffering, Unknown};
+				buffering -> {Total + 1, Healthy, Failing, Buffering + 1, Unknown};
+				_         -> {Total + 1, Healthy, Failing, Buffering, Unknown + 1}
 			end
-		end, {0, 0, 0, 0}, Systems),
+		end, {0, 0, 0, 0, 0}, Systems),
 	Summary = #{
 		<<"total_systems">> => TotalSystems,
 		<<"healthy">>       => HealthyCount,
 		<<"failing">>       => FailingCount,
+		<<"buffering">>     => BufferingCount,
 		<<"unknown">>       => UnknownCount
 	},
+	% A low uptime means buffering/unknown statuses may just be the cache filling after a restart.
+	{UptimeMs, _} = erlang:statistics(wall_clock),
 	jiffy:encode(#{
 		<<"systems">> => EncodedSystems,
-		<<"summary">> => Summary
+		<<"summary">> => Summary,
+		<<"uptime_seconds">> => UptimeMs div 1000
 	}).
 
 encodeInfo(Systems, PollStats) ->
@@ -199,7 +204,11 @@ encodeInfo(Systems, PollStats) ->
 		?assertEqual(4, maps:get(<<"total_systems">>, Summary)),
 		?assertEqual(1, maps:get(<<"healthy">>, Summary)),
 		?assertEqual(1, maps:get(<<"failing">>, Summary)),
-		% buffering counts towards unknown in summary (not definitively healthy or failing)
-		?assertEqual(2, maps:get(<<"unknown">>, Summary)).
+		?assertEqual(1, maps:get(<<"buffering">>, Summary)),
+		?assertEqual(1, maps:get(<<"unknown">>, Summary)).
+
+	encodeStatus_reports_uptime_test() ->
+		Uptime = maps:get(<<"uptime_seconds">>, jiffy:decode(encodeStatus([]), [return_maps])),
+		?assert(is_integer(Uptime) andalso Uptime >= 0).
 
 -endif.

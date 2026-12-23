@@ -66,7 +66,7 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 					},
 					alerting:state_change(SystemContext, SuppressionMap, Notifiers)
 			end,
-			AnnotatedChecks = status:annotateCheckStatuses(NormalisedChecks),
+			AnnotatedChecks = status:annotateCheckStatuses(NormalisedChecks, OldNormalisedCache),
 			% Record the current time for this source. Used by the view to render
 			% a per-section freshness indicator that reveals data-source-dark states.
 			NewSourceTimestamps = maps:put(Source, erlang:system_time(second), OldSourceTimestamps),
@@ -188,7 +188,7 @@ pending_verification(System, SystemMap) ->
 			<<"stale">> => #{<<"ok">> => false},
 			<<"fetch-info">> => #{<<"ok">> => true, <<"dependsOn">> => <<"lucos_dns">>}
 		},
-		Normalised = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks)),
+		Normalised = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks), #{}),
 		SystemMap = #{
 			"lucos_dns" => #system_state{host="dns", system_type=system},
 			"lucos_repos" => #system_state{host="repos", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=Normalised, emailed=case Alerted of true -> #{<<"stale">> => #{<<"ok">> => false}}; false -> #{} end}
@@ -962,7 +962,7 @@ pending_verification(System, SystemMap) ->
 		PublishFun = fun(SystemList) -> Self ! {published, SystemList} end,
 		Checks1 = #{<<"fetch-info">> => #{<<"ok">> => true}},
 		Checks2 = #{<<"fetch-info">> => #{<<"ok">> => false}},
-		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks1, sets:new([{version, 2}]))),
+		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks1, sets:new([{version, 2}])), #{}),
 		ExistingState = {
 			#{"lucos_foo" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => Checks1}, normalised_cache=ExistingAnnotated}},
 			#{},
@@ -986,7 +986,7 @@ pending_verification(System, SystemMap) ->
 		Self = self(),
 		PublishFun = fun(SystemList) -> Self ! {published, SystemList} end,
 		Checks = #{<<"fetch-info">> => #{<<"ok">> => true}},
-		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks)),
+		ExistingAnnotated = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks), #{}),
 		ExistingState = {
 			#{"lucos_foo" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=ExistingAnnotated}},
 			#{},
