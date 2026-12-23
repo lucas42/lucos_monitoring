@@ -1,5 +1,5 @@
 -module(status).
--export([annotateCheckStatuses/1, build_system_list/2, computePollStats/1]).
+-export([annotateCheckStatuses/2, build_system_list/2, computePollStats/1]).
 -include("monitoring_state.hrl").
 
 % Computes the status atom for a single normalised check.
@@ -44,14 +44,23 @@ computeCheckStatusText(Status, Check) ->
 			atom_to_binary(Other, utf8)
 	end.
 
-% Adds <<"status">> and <<"statusText">> fields to every check in the normalised cache.
+% Adds <<"status">> and <<"statusText">> fields to every check in the normalised cache,
+% plus <<"bufferingSince">> while it's buffering.  OldCache is the previously annotated cache.
 % Called at write-time (after normaliseChecks) so {fetch, all} reads pre-computed values.
-annotateCheckStatuses(NormalisedCache) ->
-	maps:map(fun(_CheckId, Check) ->
+annotateCheckStatuses(NormalisedCache, OldCache) ->
+	maps:map(fun(CheckId, Check) ->
 		Status = computeCheckStatus(Check),
 		StatusText = computeCheckStatusText(Status, Check),
-		maps:merge(Check, #{<<"status">> => Status, <<"statusText">> => StatusText})
+		Annotated = maps:merge(Check, #{<<"status">> => Status, <<"statusText">> => StatusText}),
+		annotateBufferingSince(Status, maps:get(CheckId, OldCache, #{}), Annotated)
 	end, NormalisedCache).
+
+% Carries the time over while a check stays buffering; any other status clears it.
+annotateBufferingSince(buffering, OldCheck, Check) ->
+	Now = list_to_binary(calendar:system_time_to_rfc3339(erlang:system_time(second), [{offset, "Z"}])),
+	Check#{<<"bufferingSince">> => maps:get(<<"bufferingSince">>, OldCheck, Now)};
+annotateBufferingSince(_Status, _OldCheck, Check) ->
+	maps:remove(<<"bufferingSince">>, Check).
 
 % Computes the system-level status atom by walking the priority list from ADR-0001.
 % Per-check status must already be annotated (<<"status">> present in each check map).
@@ -152,7 +161,7 @@ buildCheckOutput(CheckId, Check) ->
 			Val when is_binary(Val) -> maps:put(Key, Val, Acc);
 			_ -> Acc
 		end
-	end, Base, [<<"techDetail">>, <<"debug">>, <<"link">>]).
+	end, Base, [<<"techDetail">>, <<"debug">>, <<"link">>, <<"bufferingSince">>]).
 
 % Builds the metric output map.
 buildMetricOutput(MetricId, Metric) ->
@@ -405,4 +414,17 @@ computePollStats(Timings) ->
 		Output = buildSystemOutput("host1.example.com", "lucos_foo", system, #{}, #{}, #{}, #{}, #{}),
 		?assertEqual(0, maps:get(<<"last_updated">>, Output)),
 		?assertEqual(0, maps:get(<<"oldest_source_ts">>, Output)).
+	bufferingSince_is_kept_while_buffering_and_cleared_after_test() ->
+		Buffering = #{<<"ok">> => true, <<"consecutiveUnknownsCount">> => 1},
+		#{<<"c">> := #{<<"bufferingSince">> := First} = Annotated} = annotateCheckStatuses(#{<<"c">> => Buffering}, #{}),
+		?assertMatch(#{<<"bufferingSince">> := First}, buildCheckOutput(<<"c">>, Annotated)),
+		?assertMatch({match, _}, re:run(First, "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$")),
+		Earlier = <<"2026-01-01T00:00:00Z">>,
+		OldCache = #{<<"c">> => Buffering#{<<"status">> => buffering, <<"bufferingSince">> => Earlier}},
+		?assertMatch(#{<<"c">> := #{<<"bufferingSince">> := Earlier}}, annotateCheckStatuses(#{<<"c">> => Buffering}, OldCache)),
+		% A check carried forward unread still has the key, which must go once it stops buffering.
+		Healthy = #{<<"ok">> => true, <<"bufferingSince">> => Earlier},
+		#{<<"c">> := Recovered} = annotateCheckStatuses(#{<<"c">> => Healthy}, OldCache),
+		?assertNot(maps:is_key(<<"bufferingSince">>, Recovered)).
+
 -endif.
