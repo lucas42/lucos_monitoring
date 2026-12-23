@@ -1,5 +1,5 @@
 -module(alerting).
--export([systemExists/2, collect_active_sources/2, state_change/3]).
+-export([systemExists/2, collect_active_sources/2, state_change/3, email_news/2, send_email/3]).
 -include("monitoring_state.hrl").
 
 systemExists(System, SystemMap) ->
@@ -36,14 +36,15 @@ notify_all(Notification, Notifiers) ->
 		catch ExClass:ExReason ->
 			logger:error("Notify failed for ~p on ~p: ~p ~p", [System, Host, ExClass, ExReason])
 		end
-	end, Notifiers).
+	end, [NotifyFn || NotifyFn <- Notifiers, is_function(NotifyFn)]).
 
 % Decides what to say about a system after one of its sources reports, by comparing
 % what's failing with what the last email said was failing. See ADR-0005.
 %
 % SystemContext: host, system, source (the one which just reported), current_checks,
-% was_failing (failing checks before this report), metrics and emailed.
-% Returns {NewSuppressionMap, NewEmailed}.
+% was_failing (failing checks before this report), metrics and last_told (what
+% this channel was last told is failing).
+% Returns {NewSuppressionMap, NewLastTold}.
 state_change(SystemContext = #{system := System}, SuppressionMap, Notifiers) ->
 	Now = erlang:system_time(second),
 	case maps:get(System, SuppressionMap, undefined) of
@@ -53,7 +54,7 @@ state_change(SystemContext = #{system := System}, SuppressionMap, Notifiers) ->
 			case windowExpired(System, SuppressionMap) of
 				false ->
 					% Deploying: no email, but record new failures we haven't emailed about.
-					#{current_checks := Checks, emailed := Emailed} = SystemContext,
+					#{current_checks := Checks, last_told := Emailed} = SystemContext,
 					Hidden = maps:without(maps:keys(Emailed), check_normalisation:failingChecks(Checks)),
 					record_hidden(Hidden, SystemContext, Notifiers),
 					{SuppressionMap, Emailed};
@@ -70,13 +71,13 @@ state_change(SystemContext = #{system := System}, SuppressionMap, Notifiers) ->
 					{Hidden, _} = split_hidden(SystemContext, SuppressionMap),
 					record_hidden(Hidden, SystemContext, Notifiers),
 					StillPending = Pending#pending_verification{sources = Remaining},
-					{maps:put(System, StillPending, SuppressionMap), maps:get(emailed, SystemContext)}
+					{maps:put(System, StillPending, SuppressionMap), maps:get(last_told, SystemContext)}
 			end
 	end.
 
 % Splits failing checks into {Hidden, Visible}. A failure is hidden if something it
 % depends on is deploying, unless we've already emailed about it.
-split_hidden(#{system := System, current_checks := Checks, emailed := Emailed}, SuppressionMap) ->
+split_hidden(#{system := System, current_checks := Checks, last_told := Emailed}, SuppressionMap) ->
 	maps:fold(fun(Key, Check, {HiddenAcc, VisibleAcc}) ->
 		case not maps:is_key(Key, Emailed)
 				andalso depends_on:is_dependency_suppressed(Check, System, SuppressionMap) of
@@ -86,20 +87,48 @@ split_hidden(#{system := System, current_checks := Checks, emailed := Emailed}, 
 	end, {#{}, #{}}, check_normalisation:failingChecks(Checks)).
 
 compare_with_last_email(SystemContext, SuppressionMap, Notifiers) ->
-	#{host := Host, system := System, emailed := Emailed} = SystemContext,
+	#{host := Host, system := System, last_told := Emailed} = SystemContext,
 	{Hidden, Visible} = split_hidden(SystemContext, SuppressionMap),
 	record_hidden(Hidden, SystemContext, Notifiers),
-	Unchanged = lists:sort(maps:keys(Visible)) =:= lists:sort(maps:keys(Emailed)),
-	% Never send an all-clear while a failure is hidden.
-	UnsafeAllClear = map_size(Visible) =:= 0 andalso map_size(Hidden) > 0,
-	case Unchanged orelse UnsafeAllClear of
-		true ->
-			{SuppressionMap, Emailed};
+	case is_news(Visible, Hidden, Emailed, false) of
 		false ->
-			logger:notice("Failing checks for ~p on ~p differ from the last email", [System, Host]),
+			{SuppressionMap, Emailed};
+		true ->
+			logger:notice("Failing checks for ~p on ~p have changed", [System, Host]),
 			notify(SystemContext, Visible, false, Notifiers),
 			{SuppressionMap, Visible}
 	end.
+
+is_news(Visible, Hidden, LastTold, Uncertain) ->
+	Changed = Uncertain orelse lists:sort(maps:keys(Visible)) =/= lists:sort(maps:keys(LastTold)),
+	% Never send an all-clear while a failure is hidden.
+	UnsafeAllClear = map_size(Visible) =:= 0 andalso map_size(Hidden) > 0,
+	Changed andalso not UnsafeAllClear.
+
+% Whether an email is due, given the SuppressionMap which state_change returned.
+% A system still in it is deploying or waiting for results, so says nothing.
+email_news(SystemContext = #{system := System, uncertain := Uncertain, last_told := LastTold}, SuppressionMap) ->
+	case maps:is_key(System, SuppressionMap) of
+		true -> none;
+		false ->
+			{Hidden, Visible} = split_hidden(SystemContext, SuppressionMap),
+			case is_news(Visible, Hidden, LastTold, Uncertain) of
+				true -> {send, Visible};
+				false -> none
+			end
+	end.
+
+send_email(SystemContext, Failing, SendFn) ->
+	logger:notice("Failing checks for ~p differ from the last email", [maps:get(system, SystemContext)]),
+	#{host := Host, system := System, metrics := Metrics, last_told := LastTold} = SystemContext,
+	SendFn(#{
+		host => Host,
+		system => System,
+		failing_checks => Failing,
+		was_failing => LastTold,
+		suppressed => false,
+		metrics => Metrics
+	}).
 
 % Records hidden failures, once each time a new one appears.
 record_hidden(Hidden, SystemContext = #{system := System, was_failing := WasFailing}, Notifiers) ->
@@ -111,7 +140,7 @@ record_hidden(Hidden, SystemContext = #{system := System, was_failing := WasFail
 	end.
 
 % An all-clear carries the checks from the last email as was_failing.
-notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}, Failing, Suppressed, Notifiers) ->
+notify(#{host := Host, system := System, metrics := Metrics, last_told := Emailed}, Failing, Suppressed, Notifiers) ->
 	notify_all(#{
 		host => Host,
 		system => System,
@@ -159,7 +188,7 @@ notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1.example.com", system => "lucos_time",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, emailed => #{}},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, last_told => #{}},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1.example.com", system := "lucos_time", suppressed := true}} ->
@@ -179,7 +208,7 @@ notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1.example.com", system => "lucos_time",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, emailed => #{}},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, last_told => #{}},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1.example.com", system := "lucos_time", failing_checks := FailingNow, suppressed := false}} ->
@@ -198,7 +227,7 @@ notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_backups",
-		               current_checks => SystemChecks, was_failing => SystemChecks, metrics => #{}, emailed => SystemChecks},
+		               current_checks => SystemChecks, was_failing => SystemChecks, metrics => #{}, last_told => SystemChecks},
 		             SuppressionMap, [Notifier]),
 		?assertEqual([], collect_notifications(1, [])).
 
@@ -210,7 +239,7 @@ notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_foo",
-		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, emailed => #{}},
+		               current_checks => SystemChecks, was_failing => #{}, metrics => #{}, last_told => #{}},
 		             SuppressionMap, [Notifier]),
 		receive
 			{notified, #{host := "host1", system := "lucos_foo", failing_checks := FailingNow, suppressed := true}} ->
@@ -228,7 +257,7 @@ notify(#{host := Host, system := System, metrics := Metrics, emailed := Emailed}
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
 		state_change(#{host => "host1", system => "lucos_foo",
-		               current_checks => Old#{<<"new-failure">> => Failing}, was_failing => Old, metrics => #{}, emailed => Old},
+		               current_checks => Old#{<<"new-failure">> => Failing}, was_failing => Old, metrics => #{}, last_told => Old},
 		             SuppressionMap, [Notifier]),
 		[{notified, #{failing_checks := Hidden, suppressed := true}}] = collect_notifications(2, []),
 		?assertEqual([<<"new-failure">>], maps:keys(Hidden)).
