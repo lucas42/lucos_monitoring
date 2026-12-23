@@ -74,10 +74,9 @@ runChecks(StatePid, {Id, Type, Host, Ports}) ->
 	ok = gen_server:cast(StatePid, {updateSystem, Host, Id, Type, ports, Checks, #{}}).
 
 % Opens a bare TCP connection (no payload, no TLS) to Host:Port with a 1s deadline.
-% A successful connect → ok: true. Connection-level errors classify to `unknown` so
-% the UnknownsGate absorbs a single-poll restart blip; a port that stays unreachable
-% escalates to a real failure after ?CONSECUTIVE_UNKNOWNS_THRESHOLD polls. Only a
-% genuinely unexpected error returns ok: false immediately.
+% A successful connect → ok: true. A refusal or unexpected error → ok: false, which
+% failThreshold holds for one poll. Other connection errors → `unknown`, which only
+% escalates after ?CONSECUTIVE_UNKNOWNS_THRESHOLD polls.
 checkPortReachable(Host, Port, Purpose) ->
 	TechDetail = list_to_binary(
 		"Confirms a TCP connection can be established to port " ++ integer_to_list(Port) ++
@@ -93,14 +92,13 @@ checkPortReachable(Host, Port, Purpose) ->
 			#{<<"ok">> => Ok, <<"techDetail">> => TechDetail, <<"debug">> => list_to_binary(Debug)}
 	end.
 
-% Maps a gen_tcp:connect error to {ok-value, debug-string}. Connection-level errors
-% are transient-or-sustained ambiguous on any single poll, so they report `unknown`
-% and lean on the UnknownsGate to escalate a persistent one. An unrecognised error is
-% surfaced loudly as `false`.
+% Maps a gen_tcp:connect error to {ok-value, debug-string}. A refusal is a clear answer
+% (the host is reachable and nothing is listening) so it is `false`, as is an
+% unrecognised error. The rest mean we couldn't tell, so they are `unknown`.
 classifyConnectError(Host, Port, Reason) ->
 	Target = Host ++ ":" ++ integer_to_list(Port),
 	case Reason of
-		econnrefused -> {unknown, "TCP connection to " ++ Target ++ " refused (listener may be down or restarting)"};
+		econnrefused -> {false, "TCP connection to " ++ Target ++ " refused (listener may be down or restarting)"};
 		etimedout    -> {unknown, "TCP connection to " ++ Target ++ " timed out"};
 		timeout      -> {unknown, "TCP connection to " ++ Target ++ " timed out (1s connect deadline)"};
 		ehostunreach -> {unknown, "No route to host " ++ Host};
@@ -189,10 +187,10 @@ make_port_probe_check(Check) ->
 		% original fields preserved
 		?assertEqual(true, maps:get(<<"ok">>, Result)).
 
-	% Connection-level errors classify to unknown (UnknownsGate escalates a sustained one).
+	% A refusal is a definite failure.
 	classifyConnectError_econnrefused_test() ->
 		{Ok, Debug} = classifyConnectError("mail.l42.eu", 25, econnrefused),
-		?assertEqual(unknown, Ok),
+		?assertEqual(false, Ok),
 		?assert(string:str(Debug, "refused") > 0).
 
 	classifyConnectError_timeout_test() ->
