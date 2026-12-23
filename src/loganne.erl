@@ -93,7 +93,7 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 			end,
 			Body = jiffy:encode(FullBody),
 			Request = {Endpoint, [{"User-Agent", os:getenv("SYSTEM", "")}], "application/json", Body},
-			try httpc:request(post, Request, [], []) of
+			try httpc:request(post, Request, [{timeout, timer:seconds(5)}], []) of
 				{ok, {{_, StatusCode, _}, _, _}} when StatusCode >= 200, StatusCode < 300 ->
 					logger:info("Loganne event ~p sent successfully to ~p", [EventType, Endpoint]);
 				{ok, {{_, StatusCode, _}, _, ResponseBody}} ->
