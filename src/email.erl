@@ -1,16 +1,13 @@
 -module(email).
 -export([notify/1]).
+% Longest to wait for the mail library, which can otherwise take 20 minutes.
+-define(SEND_TIMEOUT_MS, 120000).
 
 
 % Sends a monitoring email for a system. Accepts a Notification map.
-% Suppressed alerts (deploy windows / dependency suppression) are silently dropped —
-% the first clause below does that. Every other notification that reaches this module
-% is sent, including a recovery (empty failing_checks → "Everything OK on X."): the
-% caller only emits a recovery when the last email said something was failing (see ADR-0005).
+% Blocks until the result is known, and returns sent, not_sent or maybe_sent.
+% A recovery (empty failing_checks) is emailed as "Everything OK on X." (see ADR-0005).
 % Other keys in the map are accepted but unused.
-notify(#{suppressed := true}) ->
-	% Do not send emails during a suppressed deploy window or for dependency-suppressed checks
-	ok;
 notify(#{host := Host, system := SystemName, failing_checks := FailingChecks, metrics := SystemMetrics}) ->
 	System = getSystemTitle(Host, SystemName),
 	% Use Host for consistent Subject lines so things get bundled into nice threads;
@@ -118,6 +115,43 @@ getMetricSummary(SystemMetrics) ->
 		% No parenthetical techDetail section when techDetail is absent
 		?assertEqual(0, string:str(Result, "()")).
 
+	classify_test() ->
+		?assertEqual(sent, classify({ok, <<"250 ok">>})),
+		?assertEqual(not_sent, classify({error, retries_exceeded, {network_failure, "relay", {error, econnrefused}}})),
+		?assertEqual(not_sent, classify({error, no_more_hosts, {permanent_failure, "relay", <<"auth">>}})),
+		?assertEqual(not_sent, classify({error, send, {temporary_failure, "relay", <<"451">>}})),
+		?assertEqual(not_sent, classify({error, send, {permanent_failure, "relay", <<"554">>}})),
+		?assertEqual(maybe_sent, classify({error, send, {network_failure, "relay", {error, closed}}})),
+		?assertEqual(maybe_sent, classify({exit, timeout})).
+
+	% Stands in for gen_smtp_client:send/3, which runs Body in a linked process.
+	fake_send(Body) ->
+		fun(Callback) -> {ok, spawn_link(fun() -> Body(Callback) end)} end.
+
+	% await_result traps exits, so give it a process of its own.
+	await_in_process(Send) ->
+		{Pid, Ref} = spawn_monitor(fun() -> exit({result, await_result(Send, 200)}) end),
+		receive {'DOWN', Ref, process, Pid, {result, Result}} -> Result end.
+
+	await_result_test() ->
+		?assertEqual(sent, await_in_process(fake_send(fun(Callback) -> Callback({ok, <<"250">>}) end))),
+		?assertEqual(maybe_sent, await_in_process(fake_send(fun(_) -> exit(boom) end))),
+		?assertEqual(maybe_sent, await_in_process(fake_send(fun(_) -> timer:sleep(5000) end))),
+		?assertEqual(not_sent, await_in_process(fun(_) -> {error, no_relay} end)).
+
+	% The real library against a port nothing listens on.
+	unreachable_mail_server_is_not_sent_test_() ->
+		{timeout, 30, fun() ->
+			{ok, Listen} = gen_tcp:listen(0, [{ip, {127,0,0,1}}]),
+			{ok, Port} = inet:port(Listen),
+			gen_tcp:close(Listen),
+			Send = fun(Callback) ->
+				gen_smtp_client:send({"a@example.com", ["b@example.com"], "x"}, [{relay, "127.0.0.1"}, {port, Port}, {no_mx_lookups, true}], Callback)
+			end,
+			{Pid, Ref} = spawn_monitor(fun() -> exit({result, await_result(Send, 20000)}) end),
+			receive {'DOWN', Ref, process, Pid, Outcome} -> ?assertEqual({result, not_sent}, Outcome) end
+		end}.
+
 -endif.
 
 buildContent(Subject, Sender, To, CurrentDate, MessageId, Body) ->
@@ -197,17 +231,40 @@ sendEmail(Subject, Body) ->
 			{depth, 10},
 			{server_name_indication, Relay}]}
 		],
-	gen_smtp_client:send(Email, Options, fun(Response) ->
-		case Response of
-			{ok, _ } ->
-				ok;
-			{error, send, {permanent_failure, _, ErrorMessage}} ->
-				logger:error("Error Sending Email: ~p", [binary_to_list(ErrorMessage)]);
-			{error, send, Error} ->
-				logger:error("Unhandled Error Sending Email.  ~p", [Error]);
-			{error, Type, Error} ->
-				logger:error("Unhandled Email Error of Type ~p.  ~p", [Type, Error]);
-			_ ->
-				logger:error("Unexpected Response from sending email. ~p.", [Response])
-		end
-	end).
+	await_result(fun(Callback) -> gen_smtp_client:send(Email, Options, Callback) end, ?SEND_TIMEOUT_MS).
+
+% Send is given a callback and returns as gen_smtp_client:send/3 does.
+await_result(Send, TimeoutMs) ->
+	% The library links its send process to us, and doesn't report every crash.
+	process_flag(trap_exit, true),
+	Caller = self(),
+	case Send(fun(Response) -> Caller ! {smtp_response, self(), Response} end) of
+		{ok, Pid} ->
+			receive
+				{smtp_response, Pid, Response} ->
+					classify(Response);
+				{'EXIT', Pid, Reason} ->
+					logger:error("Email sending process ended without a result: ~p", [Reason]),
+					maybe_sent
+			after TimeoutMs ->
+				logger:error("No result from sending email after ~pms", [TimeoutMs]),
+				exit(Pid, kill),
+				maybe_sent
+			end;
+		{error, Reason} ->
+			logger:error("Email not sent: ~p", [Reason]),
+			not_sent
+	end.
+
+% Whether the email could have reached the server depends on the error's type, not its reason.
+classify({ok, _}) ->
+	sent;
+classify(Response) ->
+	logger:error("Error sending email: ~p", [Response]),
+	case Response of
+		{error, retries_exceeded, _} -> not_sent;
+		{error, no_more_hosts, _} -> not_sent;
+		{error, send, {temporary_failure, _, _}} -> not_sent;
+		{error, send, {permanent_failure, _, _}} -> not_sent;
+		_ -> maybe_sent
+	end.

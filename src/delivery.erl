@@ -1,7 +1,7 @@
 % Runs a notifier in its own process, so the state server never waits on delivery (#312).
 % One process per notifier, so each delivers its notifications in the order they were sent.
 -module(delivery).
--export([start/1]).
+-export([start/1, reporting/1]).
 
 % Returns a notifier which queues the notification and returns straight away.
 start(NotifyFn) ->
@@ -12,6 +12,22 @@ start(NotifyFn) ->
 	end),
 	fun(Notification) ->
 		Worker ! {deliver, Notification},
+		ok
+	end.
+
+% Returns a sender which runs SendFn in a new process and casts its result back to the
+% caller, which must be a gen_server. Anything but a clear answer is maybe_sent.
+reporting(SendFn) ->
+	fun(Notification = #{system := System, failing_checks := Failing}) ->
+		Server = self(),
+		spawn(fun() ->
+			Result = try SendFn(Notification)
+			catch ExClass:ExReason ->
+				logger:error("Sending email failed for ~p: ~p ~p", [System, ExClass, ExReason]),
+				maybe_sent
+			end,
+			gen_server:cast(Server, {email_result, System, Failing, Result})
+		end),
 		ok
 	end.
 
@@ -88,5 +104,13 @@ loop(NotifyFn) ->
 		receive stuck -> ok after 1000 -> erlang:error(no_alert_sent) end,
 		?assertMatch([_], gen_server:call(StatePid, {fetch, all}, 100)),
 		gen_server:stop(StatePid).
+
+	reporting_casts_the_result_or_maybe_sent_test() ->
+		Report = fun(SendFn) ->
+			ok = (reporting(SendFn))(#{system => "lucos_foo", failing_checks => #{}}),
+			receive {'$gen_cast', Cast} -> Cast after 1000 -> timeout end
+		end,
+		?assertEqual({email_result, "lucos_foo", #{}, sent}, Report(fun(_) -> sent end)),
+		?assertEqual({email_result, "lucos_foo", #{}, maybe_sent}, Report(fun(_) -> erlang:error(boom) end)).
 
 -endif.

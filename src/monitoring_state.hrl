@@ -12,8 +12,15 @@
 	normalised_cache  = #{},
 	metrics           = #{},
 	source_timestamps = #{},
-	% The checks the last email said were failing (check id => check). See ADR-0005.
-	emailed           = #{}
+	% What each channel was last told is failing (check id => check). See ADR-0005.
+	logged            = #{},
+	% Only updated once an email is confirmed sent.
+	emailed           = #{},
+	% An email might have arrived, so what the reader knows is uncertain.
+	email_uncertain   = false,
+	email_in_flight   = false,
+	% Monotonic seconds before which no retry is sent.
+	email_retry_at    = undefined
 }).
 
 % The system is deploying, until expiry_time.

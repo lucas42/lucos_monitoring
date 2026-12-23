@@ -11,6 +11,7 @@
 -define(UPDATE_GAP_MS, 500).
 -endif.
 -include_lib("eunit/include/eunit.hrl").
+	-include("monitoring_state.hrl").
 
 -define(PERIOD_MS, 60000).
 % One query for every repo takes over half of GitHub's 10 second limit, and can 502.
@@ -417,7 +418,7 @@ publishSource(StatePid, Repos, Checks) ->
 			apply_casts(Acc)
 		end, State, lists:seq(1, 10)),
 		{SystemMap, _, _, _, _} = Final,
-		{system_state, _, _, _, Cache, _, _, _} = maps:get("lucos_foo", SystemMap),
+		#system_state{normalised_cache = Cache} = maps:get("lucos_foo", SystemMap),
 		?assertMatch(#{<<"ok">> := unknown, <<"consecutiveUnknownsCount">> := 1}, maps:get(<<"circleci">>, Cache)),
 		?assertNot(alerted()).
 

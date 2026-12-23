@@ -1,5 +1,6 @@
 -module(monitoring_state_server).
 -behaviour(gen_server).
+-define(EMAIL_RETRY_SECONDS, 300).
 -export([start_link/2, init/1, handle_cast/2, handle_call/3]).
 -include("monitoring_state.hrl").
 
@@ -22,8 +23,8 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				normalised_cache  = OldNormalisedCache,
 				metrics           = OldMetrics,
 				source_timestamps = OldSourceTimestamps,
-				emailed           = OldEmailed
-			} = maps:get(System, SystemMap, #system_state{}),
+				logged            = OldLogged
+			} = OldState = maps:get(System, SystemMap, #system_state{}),
 			NewSourceChecksMap = maps:put(Source, SourceChecks, OldSourceChecksMap),
 			NewMergedChecks = check_normalisation:mergeSourceChecks(NewSourceChecksMap),
 			% When a source explicitly reports no checks (e.g. circleci returns 404,
@@ -50,10 +51,10 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				0 -> OldMetrics;
 				_ -> SystemMetrics
 			end,
-			{NewSuppressionMap, NewEmailed} = case IsFirstSeen of
+			{NewSuppressionMap, NewLogged, EmailContext} = case IsFirstSeen of
 				true ->
 					logger:notice("Warm-up: skipping alert for ~p on first poll", [System]),
-					{SuppressionMap, #{}};
+					{SuppressionMap, #{}, none};
 				false ->
 					SystemContext = #{
 						host => Host,
@@ -62,23 +63,25 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 						current_checks => NormalisedChecks,
 						was_failing => check_normalisation:failingChecks(OldNormalisedCache),
 						metrics => NewMetrics,
-						emailed => OldEmailed
+						last_told => OldLogged
 					},
-					alerting:state_change(SystemContext, SuppressionMap, Notifiers)
+					{Suppressions, Logged} = alerting:state_change(SystemContext, SuppressionMap, Notifiers),
+					{Suppressions, Logged, SystemContext}
 			end,
 			AnnotatedChecks = status:annotateCheckStatuses(NormalisedChecks, OldNormalisedCache),
 			% Record the current time for this source. Used by the view to render
 			% a per-section freshness indicator that reveals data-source-dark states.
 			NewSourceTimestamps = maps:put(Source, erlang:system_time(second), OldSourceTimestamps),
-			NewSystemMap = maps:put(System, #system_state{
+			NewState = OldState#system_state{
 				host              = Host,
 				system_type       = SystemType,
 				source_checks_map = NewSourceChecksMap,
 				normalised_cache  = AnnotatedChecks,
 				metrics           = NewMetrics,
 				source_timestamps = NewSourceTimestamps,
-				emailed           = NewEmailed
-			}, SystemMap),
+				logged            = NewLogged
+			},
+			NewSystemMap = maps:put(System, email_if_due(NewState, EmailContext, NewSuppressionMap, Notifiers), SystemMap),
 			% Always publish an SSE event on every updateSystem cast.
 			% The source timestamps are updated on every poll, and the client uses them
 			% to render per-section freshness indicators. Suppressing the event when
@@ -88,6 +91,12 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 			SystemList = status:build_system_list(NewSystemMap, NewSuppressionMap),
 			Publish(SystemList),
 			{noreply, {NewSystemMap, NewSuppressionMap, Notifiers, PollTimings, Publish}};
+		{email_result, System, Sent, Result} ->
+			NewSystemMap = case SystemMap of
+				#{System := State} -> SystemMap#{System := record_email_result(Result, Sent, State)};
+				_ -> SystemMap
+			end,
+			{noreply, {NewSystemMap, SuppressionMap, Notifiers, PollTimings, Publish}};
 		{poll_timing, SystemId, DurationMs, IsOk} ->
 			BurstThreshold = 3,
 			BurstWindowMs = 30000,
@@ -116,6 +125,41 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 					ok
 			end,
 			{noreply, {SystemMap, SuppressionMap, Notifiers, NewPollTimings, Publish}}
+	end.
+
+% Emails the system's news, unless one is already being sent or a retry isn't due yet.
+email_if_due(State, none, _SuppressionMap, _Notifiers) ->
+	State;
+email_if_due(State = #system_state{email_in_flight = true}, _Context, _SuppressionMap, _Notifiers) ->
+	State;
+email_if_due(State = #system_state{emailed = Emailed, email_uncertain = Uncertain, email_retry_at = RetryAt}, Context, SuppressionMap, Notifiers) ->
+	Due = RetryAt =:= undefined orelse erlang:monotonic_time(second) >= RetryAt,
+	EmailContext = Context#{last_told => Emailed, uncertain => Uncertain},
+	case {Due, proplists:get_value(email, [N || N = {email, _} <- Notifiers])} of
+		{true, SendFn} when SendFn =/= undefined ->
+			case alerting:email_news(EmailContext, SuppressionMap) of
+				{send, Failing} ->
+					alerting:send_email(EmailContext, Failing, SendFn),
+					State#system_state{email_in_flight = true};
+				none ->
+					State
+			end;
+		_ ->
+			State
+	end.
+
+% Sent is the failing checks the email listed.
+record_email_result(sent, Sent, State) ->
+	State#system_state{emailed = Sent, email_uncertain = false, email_in_flight = false, email_retry_at = undefined};
+record_email_result(Failure, Sent, State = #system_state{emailed = Emailed, email_uncertain = Uncertain}) ->
+	RetryAt = erlang:monotonic_time(second) + ?EMAIL_RETRY_SECONDS,
+	Failed = State#system_state{email_in_flight = false, email_retry_at = RetryAt},
+	case Failure of
+		not_sent ->
+			Failed#system_state{email_uncertain = Uncertain};
+		maybe_sent ->
+			% The reader only surely knows about what both emails listed.
+			Failed#system_state{emailed = maps:with(maps:keys(Sent), Emailed), email_uncertain = true}
 	end.
 
 handle_call(Request, _From, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish}) ->
@@ -191,7 +235,7 @@ pending_verification(System, SystemMap) ->
 		Normalised = status:annotateCheckStatuses(check_normalisation:normaliseChecks(#{}, Checks, Checks), #{}),
 		SystemMap = #{
 			"lucos_dns" => #system_state{host="dns", system_type=system},
-			"lucos_repos" => #system_state{host="repos", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=Normalised, emailed=case Alerted of true -> #{<<"stale">> => #{<<"ok">> => false}}; false -> #{} end}
+			"lucos_repos" => #system_state{host="repos", system_type=system, source_checks_map=#{info => Checks}, normalised_cache=Normalised, logged=case Alerted of true -> #{<<"stale">> => #{<<"ok">> => false}}; false -> #{} end}
 		},
 		drain_notifications(),
 		{SystemMap, #{}, [recording_notifier(self())], #{}, fun(_) -> ok end}.
@@ -513,7 +557,7 @@ pending_verification(System, SystemMap) ->
 		HealthyChecks = #{<<"fetch-info">> => #{<<"ok">> => true}},
 		FailingNormalisedCache = #{<<"fetch-info">> => #{<<"ok">> => false, <<"consecutiveUnknownsCount">> => 0, <<"consecutiveFailsCount">> => 1}},
 		% Prior cache had a failure AND we alerted — recovery must fire.
-		SystemMap = #{"lucos_foo" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => HealthyChecks}, normalised_cache=FailingNormalisedCache, emailed=FailingNormalisedCache}},
+		SystemMap = #{"lucos_foo" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => HealthyChecks}, normalised_cache=FailingNormalisedCache, logged=FailingNormalisedCache}},
 		PendingSources = sets:from_list([info], [{version, 2}]),
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
@@ -524,7 +568,7 @@ pending_verification(System, SystemMap) ->
 		),
 		% Suppression entry should be cleared
 		?assertEqual(#{}, NewSuppressionMap),
-		?assertEqual(#{}, emailed("lucos_foo", NewSystemMap)),
+		?assertEqual(#{}, logged("lucos_foo", NewSystemMap)),
 		receive
 			{notified, #{host := "host1.example.com", system := "lucos_foo", failing_checks := FailingNow, suppressed := false}} ->
 				?assertEqual(#{}, FailingNow, "Recovery must be emitted with empty failing checks")
@@ -575,7 +619,7 @@ pending_verification(System, SystemMap) ->
 		% Poll 1: the dependent check fails while upstream is suppressed → suppressed notification, never alerted.
 		{noreply, {SystemMap2, _, _, _, _} = State2} = handle_cast(
 			{updateSystem, "media-weighting.l42.eu", "lucos_media_weightings", system, info, FailingCheck, #{}}, State1),
-		?assertEqual(#{}, emailed("lucos_media_weightings", SystemMap2)),
+		?assertEqual(#{}, logged("lucos_media_weightings", SystemMap2)),
 		receive
 			{notified, #{suppressed := true}} -> ok
 		after 100 ->
@@ -584,7 +628,7 @@ pending_verification(System, SystemMap) ->
 		% Poll 2: the check recovers → no orphaned all-clear (we never alerted).
 		{noreply, {SystemMap3, _, _, _, _}} = handle_cast(
 			{updateSystem, "media-weighting.l42.eu", "lucos_media_weightings", system, info, HealthyCheck, #{}}, State2),
-		?assertEqual(#{}, emailed("lucos_media_weightings", SystemMap3)),
+		?assertEqual(#{}, logged("lucos_media_weightings", SystemMap3)),
 		receive
 			{notified, _} -> ?assert(false, "Orphaned all-clear must not be emitted for a dependency-suppressed recovery (#264)")
 		after 100 ->
@@ -605,7 +649,7 @@ pending_verification(System, SystemMap) ->
 		% Poll 1: real failure → unsuppressed alert, alerted flag set true.
 		{noreply, {SystemMap2, _, _, _, _} = State2} = handle_cast(
 			{updateSystem, "host1.example.com", "lucos_foo", system, info, FailingCheck, #{}}, State1),
-		?assertEqual([<<"db">>], maps:keys(emailed("lucos_foo", SystemMap2))),
+		?assertEqual([<<"db">>], maps:keys(logged("lucos_foo", SystemMap2))),
 		receive
 			{notified, #{failing_checks := F1, suppressed := false}} -> ?assert(maps:is_key(<<"db">>, F1))
 		after 100 ->
@@ -614,7 +658,7 @@ pending_verification(System, SystemMap) ->
 		% Poll 2: recovery → all-clear emitted, alerted reset to false.
 		{noreply, {SystemMap3, _, _, _, _}} = handle_cast(
 			{updateSystem, "host1.example.com", "lucos_foo", system, info, HealthyCheck, #{}}, State2),
-		?assertEqual(#{}, emailed("lucos_foo", SystemMap3)),
+		?assertEqual(#{}, logged("lucos_foo", SystemMap3)),
 		receive
 			{notified, #{failing_checks := F2, suppressed := false}} -> ?assertEqual(#{}, F2, "Recovery must carry empty failing checks")
 		after 100 ->
@@ -662,7 +706,7 @@ pending_verification(System, SystemMap) ->
 	% recovery sent), so a genuine recovery still fires the all-clear.
 	pending_verification_unchanged_failing_set_suppresses_re_alert_test() ->
 		FailingChecks = #{<<"create-backups">> => #{<<"ok">> => false}},
-		SystemMap = #{"lucos_backups" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => FailingChecks}, emailed=FailingChecks}},
+		SystemMap = #{"lucos_backups" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => FailingChecks}, logged=FailingChecks}},
 		PendingSources = sets:from_list([info], [{version, 2}]),
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
@@ -674,7 +718,7 @@ pending_verification(System, SystemMap) ->
 		% Suppression entry should be cleared
 		?assertEqual(#{}, NewSuppressionMap),
 		% Still remembered, so a later recovery sends the all-clear.
-		?assertEqual([<<"create-backups">>], maps:keys(emailed("lucos_backups", NewSystemMap))),
+		?assertEqual([<<"create-backups">>], maps:keys(logged("lucos_backups", NewSystemMap))),
 		receive
 			{notified, _} -> ?assert(false, "No re-alert expected when failing set is unchanged after deploy")
 		after 100 ->
@@ -687,7 +731,7 @@ pending_verification(System, SystemMap) ->
 		ExistingFailure = #{<<"create-backups">> => #{<<"ok">> => false}},
 		NewFailure = #{<<"new-check">> => #{<<"ok">> => false}},
 		FailingChecks = maps:merge(ExistingFailure, NewFailure),
-		SystemMap = #{"lucos_backups" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => FailingChecks}, emailed=ExistingFailure}},
+		SystemMap = #{"lucos_backups" => #system_state{host="host1.example.com", system_type=system, source_checks_map=#{info => FailingChecks}, logged=ExistingFailure}},
 		PendingSources = sets:from_list([info], [{version, 2}]),
 		Notifier = recording_notifier(self()),
 		drain_notifications(),
@@ -1085,7 +1129,7 @@ pending_verification(System, SystemMap) ->
 			?assert(false, "Expected unsuppressed alert on first poll after window expiry")
 		end,
 		% (b) the emailed list is now set
-		?assertEqual([<<"fetch-info">>], maps:keys(emailed("lucos_foo", SystemMap2))),
+		?assertEqual([<<"fetch-info">>], maps:keys(logged("lucos_foo", SystemMap2))),
 		% (c) window entry removed — so the next poll cannot re-fire via windowExpired
 		?assertEqual(#{}, NewSuppressionMap),
 		% Poll 2: same failing check, window now absent — must NOT re-alert (self-limiting).
@@ -1157,8 +1201,8 @@ pending_verification(System, SystemMap) ->
 		end.
 
 	% --- ADR-0005 ---
-	emailed(System, SystemMap) ->
-		(maps:get(System, SystemMap))#system_state.emailed.
+	logged(System, SystemMap) ->
+		(maps:get(System, SystemMap))#system_state.logged.
 
 	% The failing check names (and hidden flag) of every notification so far.
 	notifications() ->
@@ -1308,4 +1352,101 @@ pending_verification(System, SystemMap) ->
 		Again = finish("lucos_repos", deploy("lucos_repos", time_out(two_source_deploy("lucos_repos")))),
 		#pending_verification{deadline = Deadline} = maps:get("lucos_repos", element(2, Again)),
 		?assert(Deadline > erlang:system_time(second)).
+
+	% --- Emails which fail to send (#344) ---
+	email_fixture() ->
+		Self = self(),
+		Notifiers = [
+			fun(Notification) -> Self ! {logged, Notification} end,
+			{email, fun(Notification) -> Self ! {emailing, Notification} end}
+		],
+		report([db], true, {#{}, #{}, Notifiers, #{}, fun(_) -> ok end}).
+
+	% Reports that the given checks are all passing, or all failing.
+	report(Checks, Ok, State) ->
+		SourceChecks = maps:from_list([{atom_to_binary(C), #{<<"ok">> => Ok}} || C <- Checks]),
+		{noreply, NewState} = handle_cast({updateSystem, "foo", "lucos_foo", system, info, SourceChecks, #{}}, State),
+		NewState.
+
+	% The failing checks of the email just started, or none.
+	emailing() ->
+		receive {emailing, #{failing_checks := Failing}} -> lists:sort(maps:keys(Failing))
+		after 0 -> none
+		end.
+
+	logged_count(Count) ->
+		receive {logged, _} -> logged_count(Count + 1)
+		after 0 -> Count
+		end.
+
+	email_result(Result, Checks, State) ->
+		Sent = maps:from_list([{atom_to_binary(C), #{<<"ok">> => false}} || C <- Checks]),
+		{noreply, NewState} = handle_cast({email_result, "lucos_foo", Sent, Result}, State),
+		NewState.
+
+	wait_for_retry({SystemMap, Suppressions, Notifiers, PollTimings, Publish}) ->
+		Due = maps:map(fun(_, S) -> S#system_state{email_retry_at = erlang:monotonic_time(second)} end, SystemMap),
+		{Due, Suppressions, Notifiers, PollTimings, Publish}.
+
+	failed_email_is_retried_with_current_failures_test() ->
+		Failing = report([db], false, email_fixture()),
+		?assertEqual([<<"db">>], emailing()),
+		Failed = email_result(not_sent, [db], Failing),
+		Waiting = report([db, disk], false, Failed),
+		?assertEqual(none, emailing()),
+		Retried = report([db, disk], false, wait_for_retry(Waiting)),
+		?assertEqual([<<"db">>, <<"disk">>], emailing()),
+		Sent = email_result(sent, [db, disk], Retried),
+		report([db, disk], false, Sent),
+		?assertEqual(none, emailing()),
+		% One Loganne event per change, none for the retry.
+		?assertEqual(2, logged_count(0)).
+
+	nothing_is_emailed_if_recovered_before_any_alert_got_through_test() ->
+		Failing = report([db], false, email_fixture()),
+		?assertEqual([<<"db">>], emailing()),
+		Recovered = report([db], true, email_result(not_sent, [db], Failing)),
+		report([db], true, wait_for_retry(Recovered)),
+		?assertEqual(none, emailing()).
+
+	only_one_email_at_a_time_test() ->
+		Failing = report([db], false, email_fixture()),
+		?assertEqual([<<"db">>], emailing()),
+		report([db, disk], false, Failing),
+		?assertEqual(none, emailing()).
+
+	% The reader may have had the all-clear, so the failure which follows it must be emailed.
+	uncertain_all_clear_is_followed_up_test() ->
+		Alerted = email_result(sent, [db], report([db], false, email_fixture())),
+		?assertEqual([<<"db">>], emailing()),
+		Recovered = report([db], true, Alerted),
+		?assertEqual([], emailing()),
+		FailingAgain = report([db], false, email_result(maybe_sent, [], Recovered)),
+		?assertEqual(none, emailing()),
+		% A later definite failure doesn't make the reader's knowledge certain again.
+		Retried = report([db], false, wait_for_retry(FailingAgain)),
+		?assertEqual([<<"db">>], emailing()),
+		report([db], false, wait_for_retry(email_result(not_sent, [db], Retried))),
+		?assertEqual([<<"db">>], emailing()).
+
+	uncertain_alert_then_recovery_sends_all_clear_test() ->
+		Failing = report([db], false, email_fixture()),
+		?assertEqual([<<"db">>], emailing()),
+		Recovered = report([db], true, email_result(maybe_sent, [db], Failing)),
+		report([db], true, wait_for_retry(Recovered)),
+		?assertEqual([], emailing()).
+
+	% A failure whose alert didn't send can be hidden by a deploy.
+	unsent_failure_is_hidden_by_a_dependency_deploy_test() ->
+		Check = fun(State) ->
+			{noreply, NewState} = handle_cast({updateSystem, "foo", "lucos_foo", system, info, #{<<"db">> => #{<<"ok">> => false, <<"dependsOn">> => <<"lucos_dns">>}}, #{}}, State),
+			NewState
+		end,
+		Failed = email_result(not_sent, [db], Check(email_fixture())),
+		?assertEqual([<<"db">>], emailing()),
+		{SystemMap, _, Notifiers, PollTimings, Publish} = wait_for_retry(Failed),
+		Deploying = #{"lucos_dns" => #suppression_window{expiry_time = erlang:system_time(second) + 600}},
+		Check({SystemMap, Deploying, Notifiers, PollTimings, Publish}),
+		?assertEqual(none, emailing()).
+
 -endif.

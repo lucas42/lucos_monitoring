@@ -66,7 +66,7 @@ annotateBufferingSince(_Status, _OldCheck, Check) ->
 % Per-check status must already be annotated (<<"status">> present in each check map).
 %
 % During an active suppression window, the system shows as `suppressed` unless
-% something we've emailed about is still failing.
+% something we've alerted about is still failing.
 computeSystemStatus(SystemId, NormalisedCache, Emailed, SuppressionMap) ->
 	Now = erlang:system_time(second),
 	case maps:get(SystemId, SuppressionMap, undefined) of
@@ -111,17 +111,17 @@ aggregateCheckStatuses(SystemId, NormalisedCache, SuppressionMap) ->
 % Builds the full system list as returned by {fetch, all}.
 % Used by both {fetch, all} handler and the publish hook at each mutation site.
 build_system_list(SystemMap, SuppressionMap) ->
-	maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps, emailed = Emailed}, Acc) ->
-		[buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Emailed, SuppressionMap, SourceTimestamps) | Acc]
+	maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps, logged = Logged}, Acc) ->
+		[buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Logged, SuppressionMap, SourceTimestamps) | Acc]
 	end, [], SystemMap).
 
 % Builds the system output map returned by {fetch, all}.
 % Includes <<"host">> for view-layer URL construction (not in ADR spec but required for rendering).
 % SourceTimestamps is #{source_atom => unix_seconds} — used to compute freshness fields.
-buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Emailed, SuppressionMap, SourceTimestamps) ->
+buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Logged, SuppressionMap, SourceTimestamps) ->
 	Checks = [buildCheckOutput(CheckId, Check) || {CheckId, Check} <- maps:to_list(NormalisedCache)],
 	MetricsList = [buildMetricOutput(MetricId, Metric) || {MetricId, Metric} <- maps:to_list(Metrics)],
-	SystemStatus = computeSystemStatus(SystemId, NormalisedCache, Emailed, SuppressionMap),
+	SystemStatus = computeSystemStatus(SystemId, NormalisedCache, Logged, SuppressionMap),
 	{LastUpdated, OldestSourceTs} = computeFreshnessTimestamps(SourceTimestamps),
 	#{
 		<<"id">>               => list_to_binary(SystemId),
