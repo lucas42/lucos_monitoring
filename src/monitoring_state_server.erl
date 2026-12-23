@@ -858,6 +858,25 @@ pending_verification(System, SystemMap) ->
 		Unreadable = {info, #{<<"fetch-info">> => #{<<"ok">> => false, <<"failThreshold">> => 2}}},
 		?assertEqual([0, 0, 0, 0, 1], notifications_per_update([db(false, 2), Unreadable] ++ other_sources() ++ [db(false, 2)])).
 
+	% A port refusing connections while its own system is deploying is only recorded as suppressed.
+	refused_port_during_own_deploy_does_not_alert_test() ->
+		Port = #{<<"port">> => #{<<"ok">> => false, <<"failThreshold">> => 2, <<"dependsOn">> => [<<"lucos_dns">>]}},
+		Deploying = suppress_system("lucos_repos", cascade_fixture(false)),
+		drain_notifications(),
+		lists:foldl(fun(_, State) ->
+			{noreply, NewState} = handle_cast({updateSystem, "repos", "lucos_repos", system, ports, Port, #{}}, State),
+			NewState
+		end, Deploying, lists:seq(1, 3)),
+		?assertNotEqual(0, count_suppressed(0)).
+
+	% Counts suppressed notifications, failing on any which would be emailed.
+	count_suppressed(Count) ->
+		receive {notified, #{suppressed := Suppressed}} ->
+			?assert(Suppressed),
+			count_suppressed(Count + 1)
+		after 0 -> Count
+		end.
+
 	% unsuppress cascades pending_verification to systems with checks depending on the unsuppressed system.
 	unsuppress_cascades_pending_verification_test() ->
 		TimeChecks = #{<<"eolas">> => #{<<"ok">> => false, <<"dependsOn">> => <<"lucos_eolas">>}},
