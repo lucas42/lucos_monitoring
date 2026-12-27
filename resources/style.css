@@ -32,3 +32,11 @@ tr.metric[title] { cursor: help; }
 .failure-rollup a, .dependency-note a { color: inherit; }
 .system.dependent-failure { margin-left: 0.5em; padding-left: 0.5em; border-left: 4px solid #900; }
 .dependency-note { font-size: 0.85em; color: #555; margin: 0.3em 0; padding: 0 1em; }
+@media (max-width: 600px) {
+	/* Fixed columns keep every table inside the screen. Live updates would reset a scroll box. */
+	table { table-layout: fixed; width: 100%; font-size: 0.8125em; }
+	td { padding: 0.2em 0.25em; vertical-align: top; overflow-wrap: anywhere; }
+	thead td { font-size: 0.9em; }
+	thead td:first-child { width: 26%; }
+	thead td:nth-child(2) { width: 22%; }
+}
