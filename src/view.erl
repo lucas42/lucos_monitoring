@@ -24,7 +24,42 @@ render_page(Systems) ->
 % Systems with no checks are left out.
 render_dashboard_block(Systems) ->
 	WithChecks = [S || S <- Systems, maps:get(<<"checks">>, S, []) =/= []],
-	"<div id=\"checks\">\n" ++ renderAll(WithChecks) ++ "\n</div>".
+	"<div id=\"checks\">\n" ++ renderFailureRollup(WithChecks) ++ renderAll(WithChecks) ++ "\n</div>".
+
+% Summarises how many failures are likely causes and how many follow from them.
+% Renders nothing unless at least one failing system depends on another.
+renderFailureRollup(Systems) ->
+	Failing = [S || S = #{<<"status">> := failing} <- Systems],
+	Roots = lists:sort([maps:get(<<"name">>, S) || S <- Failing, not is_map_key(<<"dependsOnFailing">>, S)]),
+	case length(Failing) - length(Roots) of
+		0 -> "";
+		DependentCount ->
+			RootWord = case Roots of [_] -> "root cause"; _ -> "root causes" end,
+			"<p class=\"failure-rollup\">"
+			++ integer_to_list(length(Failing)) ++ " failing &mdash; "
+			++ integer_to_list(length(Roots)) ++ " " ++ RootWord
+			++ " (" ++ lists:flatten(lists:join(", ", [systemLink(Root) || Root <- Roots])) ++ "), "
+			++ integer_to_list(DependentCount) ++ " dependent</p>\n"
+	end.
+
+systemLink(Name) ->
+	"<a href=\"#system-" ++ binary_to_list(Name) ++ "\"><span class=\"system-name\">" ++ readableName(Name) ++ "</span></a>".
+
+readableName(Name) ->
+	re:replace(Name, "_", " ", [global, {return, list}]).
+
+renderDependencyNote(#{<<"dependsOnFailing">> := Cause}) ->
+	"<p class=\"dependency-note\">Dependent on " ++ systemLink(Cause) ++ "</p>";
+renderDependencyNote(_) -> "".
+
+% Moves each dependent system to straight after the system it depends on, keeping the order otherwise.
+groupByCause(SortedSystems) ->
+	Roots = [S || S <- SortedSystems, not is_map_key(<<"dependsOnFailing">>, S)],
+	lists:append([withDependents(Root, SortedSystems) || Root <- Roots]).
+
+withDependents(System = #{<<"name">> := Name}, SortedSystems) ->
+	[System | lists:append([withDependents(Dependent, SortedSystems)
+		|| Dependent = #{<<"dependsOnFailing">> := Cause} <- SortedSystems, Cause =:= Name])].
 
 
 formatStringFromInfo(Key, CheckInfo) ->
@@ -186,7 +221,7 @@ renderSystemMetrics(SystemMetrics) ->
 
 renderSystemHeader(Name, Host, Type, DupNameCount) ->
 	SystemId = binary_to_list(Name),
-	ReadableName = re:replace(SystemId, "_", " ", [global, {return,list}]),
+	ReadableName = readableName(SystemId),
 	{Emoji, TypeLabel} = typeToEmoji(Type),
 	EmojiHtml = "<span class=\"type-icon\" role=\"img\" aria-label=\""++TypeLabel++"\" title=\""++TypeLabel++"\">"++Emoji++"</span>\n\t\t\t\t",
 	InfoLinkHtml = case Host of
@@ -233,16 +268,21 @@ renderAll(Systems) ->
 			DupNameCount = length(lists:filter(
 				fun(S) -> maps:get(<<"name">>, S, <<>>) =:= Name end,
 				Systems)),
-			CssClass = "system " ++ statusToCssClass(Status),
+			DependentClass = case is_map_key(<<"dependsOnFailing">>, System) of
+				true -> " dependent-failure";
+				false -> ""
+			end,
+			CssClass = "system " ++ statusToCssClass(Status) ++ DependentClass,
 			Output++"
 			<div class=\""++CssClass++"\">
 				"++renderSystemHeader(Name, Host, Type, DupNameCount)++"
+				"++renderDependencyNote(System)++"
 				"++renderFreshnessIndicator(LastUpdated, OldestSourceTs)++"
 				"++renderSystemChecks(SystemChecks)++"
 				"++renderSystemMetrics(SystemMetrics)++"
 			</div>
 			"
-		end, "", SortedSystems).
+		end, "", groupByCause(SortedSystems)).
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
@@ -570,5 +610,29 @@ renderAll(Systems) ->
 		Html = render_dashboard_block(Systems),
 		?assert(string:str(Html, "stale") > 0, "dashboard must show stale warning for outdated source"),
 		?assert(string:str(Html, "Data may be outdated") > 0, "stale warning must contain explanatory text").
+
+	% --- Dependent failures (#296) ---
+	failureFixture(Name, Extra) ->
+		maps:merge(#{<<"name">> => Name, <<"status">> => failing,
+			<<"checks">> => [#{<<"id">> => <<"fetch-info">>, <<"status">> => failing}]}, Extra).
+
+	dependent_failure_is_grouped_under_its_cause_test() ->
+		Html = render_dashboard_block([
+			failureFixture(<<"lucos_aaa">>, #{<<"dependsOnFailing">> => <<"lucos_time">>}),
+			failureFixture(<<"lucos_bbb">>, #{}),
+			failureFixture(<<"lucos_time">>, #{})
+		]),
+		?assert(string:str(Html, "3 failing &mdash; 2 root causes (") > 0),
+		?assert(string:str(Html, "1 dependent") > 0),
+		?assert(string:str(Html, "Dependent on <a href=\"#system-lucos_time\">") > 0),
+		?assert(string:str(Html, "system failing dependent-failure") > 0),
+		Time = string:str(Html, "id=\"system-lucos_time\""),
+		?assert(string:str(Html, "id=\"system-lucos_bbb\"") < Time),
+		?assert(Time < string:str(Html, "id=\"system-lucos_aaa\"")).
+
+	unrelated_failures_have_no_rollup_test() ->
+		Html = render_dashboard_block([failureFixture(<<"lucos_a">>, #{}), failureFixture(<<"lucos_b">>, #{})]),
+		?assertEqual(0, string:str(Html, "failure-rollup")),
+		?assertEqual(0, string:str(Html, "dependent-failure")).
 
 -endif.

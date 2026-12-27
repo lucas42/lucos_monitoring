@@ -1,5 +1,5 @@
 -module(depends_on).
--export([is_dependency_suppressed/3, find_dependent_systems/2]).
+-export([is_dependency_suppressed/3, find_dependent_systems/2, likely_causes/1]).
 -include("monitoring_state.hrl").
 
 % Normalises a check's dependsOn field into a list of system ID strings.
@@ -61,6 +61,36 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 				end
 		end
 	end, [], SystemMap)).
+
+% Takes the normalised checks of every failing system, keyed by system ID, and returns
+% #{SystemId => CauseId} for those which depend on another failing system.
+% Single-hop.  Systems which depend on each other get no cause, as we can't tell which it is.
+likely_causes(FailingSystems) ->
+	Candidates = maps:map(fun(System, Checks) ->
+		[D || D <- declared_dependencies(Checks), D =/= System, is_map_key(D, FailingSystems)]
+	end, FailingSystems),
+	maps:fold(fun(System, Deps, Acc) ->
+		case [D || D <- Deps, not reaches(D, System, Candidates, #{})] of
+			[] -> Acc;
+			Usable ->
+				% Prefer a cause which doesn't itself depend on anything failing
+				Roots = [D || D <- Usable, maps:get(D, Candidates) =:= []],
+				Acc#{System => hd(Roots ++ Usable)}
+		end
+	end, #{}, Candidates).
+
+% Dependencies from any of a system's checks, as the check which failed may not be the one declaring it.
+% Monitoring's own probes name the router and DNS even while passing, so only count those when failing.
+declared_dependencies(Checks) ->
+	lists:usort(lists:append([normalise_depends_on(Check) || Check <- maps:values(Checks),
+		not maps:get(<<"dependsOnOnlyWhenFailing">>, Check, false)
+		orelse maps:get(<<"status">>, Check, unknown) =:= failing])).
+
+reaches(Target, Target, _Candidates, _Seen) -> true;
+reaches(From, Target, Candidates, Seen) ->
+	not is_map_key(From, Seen) andalso lists:any(fun(Next) ->
+		reaches(Next, Target, Candidates, Seen#{From => true})
+	end, maps:get(From, Candidates)).
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
@@ -243,4 +273,47 @@ find_dependent_systems(TargetSystem, SystemMap) ->
 		% Evaluating from lucos_router's own perspective — self-reference guard must skip
 		% lucos_router from the list, and lucos_dns is not in SuppressionMap → false.
 		?assertEqual(false, is_dependency_suppressed(RouterCheck, "lucos_router", SuppressionMap)).
+	% --- likely_causes (#296) ---
+	failing(DependsOn) -> #{<<"ok">> => false, <<"status">> => failing, <<"dependsOn">> => DependsOn}.
+	healthy(DependsOn) -> #{<<"ok">> => true, <<"status">> => healthy, <<"dependsOn">> => DependsOn}.
+	probe(Check) -> Check#{<<"dependsOnOnlyWhenFailing">> => true}.
+
+	% 2026-08-08: only the probe failed, and the dependency was declared on a cached check.
+	likely_causes_uses_any_check_test() ->
+		?assertEqual(#{"weightings" => "time"}, likely_causes(#{
+			"time" => #{},
+			"weightings" => #{<<"fetch-info">> => probe(failing([])), <<"time">> => healthy(<<"time">>)}
+		})).
+
+	likely_causes_ignores_passing_probe_test() ->
+		?assertEqual(#{}, likely_causes(#{
+			"lucos_dns" => #{},
+			"photos" => #{<<"fetch-info">> => probe(healthy([<<"lucos_dns">>])), <<"disk">> => failing([])}
+		})).
+
+	likely_causes_counts_failing_probe_test() ->
+		?assertEqual(#{"photos" => "lucos_dns"}, likely_causes(#{
+			"lucos_dns" => #{},
+			"photos" => #{<<"fetch-info">> => probe(failing([<<"lucos_dns">>]))}
+		})).
+
+	likely_causes_ignores_healthy_dependency_and_self_test() ->
+		?assertEqual(#{}, likely_causes(#{"a" => #{<<"x">> => failing([<<"a">>, <<"b">>])}})).
+
+	likely_causes_is_single_hop_test() ->
+		?assertEqual(#{"a" => "b", "b" => "c"}, likely_causes(#{
+			"a" => #{<<"x">> => failing(<<"b">>)}, "b" => #{<<"x">> => failing(<<"c">>)}, "c" => #{}
+		})).
+
+	likely_causes_prefers_a_root_test() ->
+		?assertEqual(#{"a" => "c", "b" => "c"}, likely_causes(#{
+			"a" => #{<<"x">> => failing([<<"b">>, <<"c">>])}, "b" => #{<<"x">> => failing(<<"c">>)}, "c" => #{}
+		})).
+
+	likely_causes_mutual_dependency_has_no_cause_test() ->
+		?assertEqual(#{"c" => "a"}, likely_causes(#{
+			"a" => #{<<"x">> => failing(<<"b">>)}, "b" => #{<<"x">> => failing(<<"a">>)},
+			"c" => #{<<"x">> => failing(<<"a">>)}
+		})).
+
 -endif.

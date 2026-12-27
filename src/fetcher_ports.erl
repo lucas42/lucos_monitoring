@@ -121,7 +121,8 @@ classifyConnectError(Host, Port, Reason) ->
 make_port_probe_check(Check) ->
 	maps:merge(Check, #{
 		<<"failThreshold">> => 2,
-		<<"dependsOn">> => [<<"lucos_dns">>]
+		<<"dependsOn">> => [<<"lucos_dns">>],
+		<<"dependsOnOnlyWhenFailing">> => true
 	}).
 
 -ifdef(TEST).

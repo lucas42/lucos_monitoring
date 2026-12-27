@@ -111,9 +111,24 @@ aggregateCheckStatuses(SystemId, NormalisedCache, SuppressionMap) ->
 % Builds the full system list as returned by {fetch, all}.
 % Used by both {fetch, all} handler and the publish hook at each mutation site.
 build_system_list(SystemMap, SuppressionMap) ->
-	maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps, logged = Logged}, Acc) ->
+	Systems = maps:fold(fun(SystemId, #system_state{host = Host, system_type = SystemType, normalised_cache = NormalisedCache, metrics = Metrics, source_timestamps = SourceTimestamps, logged = Logged}, Acc) ->
 		[buildSystemOutput(Host, SystemId, SystemType, NormalisedCache, Metrics, Logged, SuppressionMap, SourceTimestamps) | Acc]
-	end, [], SystemMap).
+	end, [], SystemMap),
+	addLikelyCauses(Systems, SystemMap).
+
+% Adds <<"dependsOnFailing">> to each failing system which depends on another failing system.
+addLikelyCauses(Systems, SystemMap) ->
+	FailingSystems = maps:from_list([
+		begin
+			SystemId = binary_to_list(Id),
+			#system_state{normalised_cache = Checks} = maps:get(SystemId, SystemMap),
+			{SystemId, Checks}
+		end || #{<<"id">> := Id, <<"status">> := failing} <- Systems]),
+	Causes = depends_on:likely_causes(FailingSystems),
+	[case maps:find(binary_to_list(maps:get(<<"id">>, System)), Causes) of
+		{ok, CauseId} -> System#{<<"dependsOnFailing">> => list_to_binary(CauseId)};
+		error -> System
+	end || System <- Systems].
 
 % Builds the system output map returned by {fetch, all}.
 % Includes <<"host">> for view-layer URL construction (not in ADR spec but required for rendering).
@@ -426,5 +441,14 @@ computePollStats(Timings) ->
 		Healthy = #{<<"ok">> => true, <<"bufferingSince">> => Earlier},
 		#{<<"c">> := Recovered} = annotateCheckStatuses(#{<<"c">> => Healthy}, OldCache),
 		?assertNot(maps:is_key(<<"bufferingSince">>, Recovered)).
+
+	build_system_list_marks_dependent_failures_test() ->
+		State = fun(Checks) -> #system_state{host = "", system_type = system, normalised_cache = Checks,
+			metrics = #{}, source_timestamps = #{}, logged = #{}} end,
+		Systems = build_system_list(#{
+			"lucos_time" => State(#{<<"a">> => #{<<"ok">> => false, <<"status">> => failing}}),
+			"lucos_weightings" => State(#{<<"b">> => #{<<"ok">> => false, <<"status">> => failing, <<"dependsOn">> => <<"lucos_time">>}})
+		}, #{}),
+		?assertEqual([<<"lucos_time">>], [C || #{<<"dependsOnFailing">> := C} <- Systems]).
 
 -endif.
