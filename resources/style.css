@@ -1,5 +1,5 @@
 .system h2 { background-color: #666; color: #fff; padding: 0.1em 1em; border-radius: 0.2em; margin-bottom: 0; overflow: hidden; }
-h2 .system-name { text-transform:capitalize; }
+.system-name { text-transform:capitalize; }
 h2 .rawInfoURL { float: right; text-decoration: none; }
 h2 .type-icon { font-size: 13px; margin: 0 10px 0 -14px; text-shadow: 0px 0px 2px lightblue; float: left; line-height: 30px; }
 .empty { font-style: italic; }
@@ -28,3 +28,7 @@ tr.metric[title] { cursor: help; }
 .system-checks > table { width: 100%; }
 .freshness-indicator { font-size: 0.75em; color: #888; text-align: right; margin: 0.1em 0 0; padding: 0 1em; font-style: italic; }
 .freshness-indicator.stale { color: #7a3b00; font-style: normal; font-weight: bold; background: #fff3e0; padding: 0.2em 1em; border-left: 3px solid #da9000; }
+.failure-rollup { font-weight: bold; text-align: center; }
+.failure-rollup a, .dependency-note a { color: inherit; }
+.system.dependent-failure { margin-left: 0.5em; padding-left: 0.5em; border-left: 4px solid #900; }
+.dependency-note { font-size: 0.85em; color: #555; margin: 0.3em 0; padding: 0 1em; }

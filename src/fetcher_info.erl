@@ -80,7 +80,8 @@ runChecks(StatePid, Id, Type, Host) ->
 make_direct_probe_check(Check) ->
 	maps:merge(Check, #{
 		<<"failThreshold">> => 2,
-		<<"dependsOn">> => [<<"lucos_router">>, <<"lucos_dns">>]
+		<<"dependsOn">> => [<<"lucos_router">>, <<"lucos_dns">>],
+		<<"dependsOnOnlyWhenFailing">> => true
 	}).
 
 checkTlsExpiry(Host) ->
