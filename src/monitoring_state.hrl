@@ -20,7 +20,9 @@
 	email_uncertain   = false,
 	email_in_flight   = false,
 	% Monotonic seconds before which no retry is sent.
-	email_retry_at    = undefined
+	email_retry_at    = undefined,
+	% Duplicate check names already warned about.
+	warned_clashes    = []
 }).
 
 % The system is deploying, until expiry_time.

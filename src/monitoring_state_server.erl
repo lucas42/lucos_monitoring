@@ -23,10 +23,15 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				normalised_cache  = OldNormalisedCache,
 				metrics           = OldMetrics,
 				source_timestamps = OldSourceTimestamps,
-				logged            = OldLogged
+				logged            = OldLogged,
+				warned_clashes    = WarnedClashes
 			} = OldState = maps:get(System, SystemMap, #system_state{}),
 			NewSourceChecksMap = maps:put(Source, SourceChecks, OldSourceChecksMap),
 			NewMergedChecks = check_normalisation:mergeSourceChecks(NewSourceChecksMap),
+			NewClashes = check_normalisation:clashingChecks(NewSourceChecksMap) -- WarnedClashes,
+			lists:foreach(fun({Name, Sources}) ->
+				logger:warning("Check ~ts for ~ts is reported by more than one source (~0p), so only one is shown", [Name, System, Sources])
+			end, NewClashes),
 			% When a source explicitly reports no checks (e.g. circleci returns 404,
 			% meaning no CI is configured for this repo), remove the keys it previously
 			% contributed from the old normalised cache. This prevents mergeMissingInfoChecks
@@ -79,7 +84,8 @@ handle_cast(Request, {SystemMap, SuppressionMap, Notifiers, PollTimings, Publish
 				normalised_cache  = AnnotatedChecks,
 				metrics           = NewMetrics,
 				source_timestamps = NewSourceTimestamps,
-				logged            = NewLogged
+				logged            = NewLogged,
+				warned_clashes    = WarnedClashes ++ NewClashes
 			},
 			NewSystemMap = maps:put(System, email_if_due(NewState, EmailContext, NewSuppressionMap, Notifiers), SystemMap),
 			% Always publish an SSE event on every updateSystem cast.

@@ -1,5 +1,5 @@
 -module(check_normalisation).
--export([mergeSourceChecks/1, normaliseChecks/3, failingChecks/1]).
+-export([mergeSourceChecks/1, clashingChecks/1, normaliseChecks/3, failingChecks/1]).
 
 % Alert-suppression chain: UnknownsGate → FailsGate.
 %
@@ -22,14 +22,24 @@
 -define(CONSECUTIVE_UNKNOWNS_THRESHOLD, 5).
 
 % Merges checks from all sources into a single flat map.
-% The current sources (info, circleci) write disjoint check key sets,
-% so fold ordering doesn't matter in practice. If a future source shares
-% keys with an existing one, override order will be non-deterministic
-% (map fold order over atom keys is unspecified in Erlang) — revisit then.
+% The sources are info (/_info, plus fetch-info and tls-certificate), circleci (circleci),
+% ci_status (ci-status-source, on lucos_monitoring only), ports (port-<n>-reachable)
+% and scheduled_jobs (each job's name, or scheduled-job if unnamed).
+% Check names must be unique within a system across all of them.  On a clash only one
+% check is kept, so the other can't alert: see clashingChecks/1.
 mergeSourceChecks(SourceChecksMap) ->
 	maps:fold(fun(_, Checks, Acc) ->
 		maps:merge(Acc, Checks)
 	end, #{}, SourceChecksMap).
+
+% Returns a sorted list of {CheckName, Sources} for names reported by more than one source.
+clashingChecks(SourceChecksMap) ->
+	ByName = maps:fold(fun(Source, Checks, Acc) ->
+		lists:foldl(fun(Name, Names) ->
+			maps:update_with(Name, fun(Sources) -> lists:sort([Source | Sources]) end, [Source], Names)
+		end, Acc, maps:keys(Checks))
+	end, #{}, SourceChecksMap),
+	lists:sort([{Name, Sources} || {Name, Sources = [_, _ | _]} <- maps:to_list(ByName)]).
 
 % If there's a problem with the 'fetch-info' check, merge the old and new checks to avoid flapiness
 mergeMissingInfoChecks(OldChecks, NewChecks) ->
