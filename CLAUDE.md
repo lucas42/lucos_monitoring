@@ -12,3 +12,7 @@
 - If the need for a change only comes up during implementation, stop and take it to the issue first.
 
 Adding a scenario doesn't need his approval.
+
+## Checking that a test can fail
+
+If you break the code on purpose to see a test fail, `rm -rf _build/test/lib/lucos_monitoring` before every run, including the one after restoring it. rebar3 can otherwise keep running the previous build.

@@ -118,6 +118,31 @@ ci_statuses_which_stay_unreadable_are_emailed_test() ->
 		?assertEqual([{"lucos_monitoring", [<<"ci-status-source">>]}], emails(M))
 	end).
 
+% The email about a broken check fails to send. It's tried again within 6 minutes.
+alert_email_which_fails_to_send_is_tried_again_test() ->
+	scenario(1, fun(M) ->
+		report(M, "lucos_photos", info, [passing(<<"db">>)]),
+		report(M, "lucos_photos", info, [failing(<<"db">>)]),
+		?assertEqual([{"lucos_photos", [<<"db">>]}], emails(M)),
+		minutes_pass(M, 6),
+		report(M, "lucos_photos", info, [failing(<<"db">>)]),
+		?assertEqual([{"lucos_photos", [<<"db">>]}], emails(M))
+	end).
+
+% You've been told lucos_time is broken. While lucos_eolas deploys, another lucos_time
+% check breaks. The email about it still lists the failure you already knew about.
+known_failure_is_not_hidden_by_a_dependency_deploy_test() ->
+	scenario(fun(M) ->
+		Check = needs(<<"lucos_eolas">>),
+		report(M, "lucos_eolas", info, [passing(<<"db">>)]),
+		report(M, "lucos_time", info, [passing(<<"eolas">>, Check), passing(<<"db">>)]),
+		report(M, "lucos_time", info, [failing(<<"eolas">>, Check), passing(<<"db">>)]),
+		?assertEqual([{"lucos_time", [<<"eolas">>]}], emails(M)),
+		deploy_starts(M, "lucos_eolas"),
+		report(M, "lucos_time", info, [failing(<<"eolas">>, Check), failing(<<"db">>)]),
+		?assertEqual([{"lucos_time", [<<"db">>, <<"eolas">>]}], emails(M))
+	end).
+
 % ── Monitoring stays quiet ──────────────────────────────────────────────────
 
 % A check breaks and recovers while its system is deploying. Nothing is sent.
@@ -161,6 +186,24 @@ known_failure_is_not_repeated_after_a_dependency_deploy_test() ->
 		?assertEqual([], emails(M))
 	end).
 
+% You've been told lucos_time is broken. While lucos_eolas deploys, that check recovers
+% but one needing lucos_eolas breaks. You aren't told all is well, and you hear about
+% the new failure once the deploy has finished.
+no_all_clear_is_sent_while_a_deploy_hides_a_failure_test() ->
+	scenario(fun(M) ->
+		Check = needs(<<"lucos_eolas">>),
+		report(M, "lucos_eolas", info, [passing(<<"db">>)]),
+		report(M, "lucos_time", info, [passing(<<"eolas">>, Check), passing(<<"db">>)]),
+		report(M, "lucos_time", info, [passing(<<"eolas">>, Check), failing(<<"db">>)]),
+		?assertEqual([{"lucos_time", [<<"db">>]}], emails(M)),
+		deploy_starts(M, "lucos_eolas"),
+		report(M, "lucos_time", info, [failing(<<"eolas">>, Check), passing(<<"db">>)]),
+		?assertEqual([], emails(M)),
+		deploy_finishes(M, "lucos_eolas"),
+		report(M, "lucos_time", info, [failing(<<"eolas">>, Check), passing(<<"db">>)]),
+		?assertEqual([{"lucos_time", [<<"eolas">>]}], emails(M))
+	end).
+
 % A check which needs two bad polls to count fails once, then passes. Nothing is sent.
 single_blip_below_the_threshold_is_not_emailed_test() ->
 	scenario(fun(M) ->
@@ -173,13 +216,23 @@ single_blip_below_the_threshold_is_not_emailed_test() ->
 
 % ── The steps used in the stories ───────────────────────────────────────────
 
-% Runs a story against a fresh state server, whose emails all arrive successfully.
+% Runs a story against a fresh state server, whose emails all arrive successfully
+% unless the story says how many of the first ones fail to send.
 scenario(Story) ->
+	scenario(0, Story).
+
+scenario(FailedSends, Story) ->
 	Test = self(),
+	Sends = counters:new(1, []),
 	Email = fun(Notification = #{system := System, failing_checks := Failing}) ->
 		Test ! {email, self(), Notification},
 		% This runs inside the server, so the result is queued ahead of the next step.
-		gen_server:cast(self(), {email_result, System, Failing, sent})
+		counters:add(Sends, 1, 1),
+		Result = case counters:get(Sends, 1) > FailedSends of
+			true -> sent;
+			false -> not_sent
+		end,
+		gen_server:cast(self(), {email_result, System, Failing, Result})
 	end,
 	{ok, Server} = monitoring_state_server:start_link([{email, Email}], fun(_) -> ok end),
 	try Story(Server)
@@ -228,5 +281,10 @@ minutes_pass(Server, Minutes) ->
 			(_, Pending = #pending_verification{deadline = Deadline}) ->
 				Pending#pending_verification{deadline = Deadline - Seconds}
 		end, Suppressions),
-		{Systems, Earlier, Notifiers, PollTimings, Publish}
+		Retrying = maps:map(fun
+			(_, State = #system_state{email_retry_at = undefined}) -> State;
+			(_, State = #system_state{email_retry_at = RetryAt}) ->
+				State#system_state{email_retry_at = RetryAt - Seconds}
+		end, Systems),
+		{Retrying, Earlier, Notifiers, PollTimings, Publish}
 	end).
