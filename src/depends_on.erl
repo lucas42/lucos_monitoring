@@ -83,7 +83,7 @@ likely_causes(FailingSystems) ->
 % Monitoring's own probes name the router and DNS even while passing, so only count those when failing.
 declared_dependencies(Checks) ->
 	lists:usort(lists:append([normalise_depends_on(Check) || Check <- maps:values(Checks),
-		not maps:get(<<"dependsOnOnlyWhenFailing">>, Check, false)
+		maps:get(<<"dependsOnOnlyWhenFailing">>, Check, false) =/= true
 		orelse maps:get(<<"status">>, Check, unknown) =:= failing])).
 
 reaches(Target, Target, _Candidates, _Seen) -> true;
@@ -289,6 +289,13 @@ reaches(From, Target, Candidates, Seen) ->
 		?assertEqual(#{}, likely_causes(#{
 			"lucos_dns" => #{},
 			"photos" => #{<<"fetch-info">> => probe(healthy([<<"lucos_dns">>])), <<"disk">> => failing([])}
+		})).
+
+	% /_info is third party data, so the flag may be any JSON value.
+	likely_causes_tolerates_non_boolean_probe_flag_test() ->
+		?assertEqual(#{"a" => "b"}, likely_causes(#{
+			"a" => #{<<"x">> => (healthy(<<"b">>))#{<<"dependsOnOnlyWhenFailing">> => <<"yes">>}},
+			"b" => #{}
 		})).
 
 	likely_causes_counts_failing_probe_test() ->
