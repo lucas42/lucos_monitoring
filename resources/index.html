@@ -42,11 +42,22 @@
 			updateFreshnessIndicators();
 			setInterval(updateFreshnessIndicators, 1000);
 
-			const source = new EventSource('/event-stream');
-			source.onmessage = function(event) {
-				document.getElementById('checks').outerHTML = event.data;
-				updateFreshnessIndicators();
-			};
+			function connect(retryDelay) {
+				const source = new EventSource('/event-stream');
+				source.onopen = function() {
+					retryDelay = 1000;
+				};
+				source.onmessage = function(event) {
+					document.getElementById('checks').outerHTML = event.data;
+					updateFreshnessIndicators();
+				};
+				source.onerror = function() {
+					// The browser retries by itself, except after an error response such as a 502
+					if (source.readyState !== EventSource.CLOSED) return;
+					setTimeout(connect, retryDelay, Math.min(retryDelay * 2, 30000));
+				};
+			}
+			connect(1000);
 		</script>
 	</body>
 </html>

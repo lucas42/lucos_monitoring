@@ -20,6 +20,8 @@ services:
       - SYSTEM
     image: lucas42/lucos_monitoring:${VERSION:-latest}
     restart: always
+    mem_limit: 1g
+    memswap_limit: 1g # Without this, Docker allows as much again in swap
     healthcheck:
       test: ["CMD-SHELL", "wget --tries=1 -qO- http://127.0.0.1:${PORT:-8080}/_info"]
       interval: 10s
