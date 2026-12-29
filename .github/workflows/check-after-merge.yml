@@ -16,10 +16,10 @@ on:
 permissions:
   contents: read
 
-# A newer merge starts the hour of checks again
+# A newer merge starts the hour of checks again. A run started by hand waits for the hour to finish
 concurrency:
   group: check-after-merge
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   check:
