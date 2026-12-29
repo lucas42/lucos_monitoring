@@ -37,7 +37,7 @@ handle(Path, Method, Body, StatePid) ->
 		"/suppress/clear" ->
 			case Method of
 				'POST' ->
-					try jiffy:decode(list_to_binary(Body), [return_maps]) of
+					try jiffy:decode(Body, [return_maps]) of
 						#{<<"systemDeployed">> := System} ->
 							gen_server:call(StatePid, {unsuppress, binary_to_list(System)}),
 							{204, "text/plain", ""};

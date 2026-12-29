@@ -43,10 +43,10 @@ renderFailureRollup(Systems) ->
 	end.
 
 systemLink(Name) ->
-	"<a href=\"#system-" ++ binary_to_list(Name) ++ "\"><span class=\"system-name\">" ++ readableName(Name) ++ "</span></a>".
+	"<a href=\"#system-" ++ htmlEscape(Name) ++ "\"><span class=\"system-name\">" ++ readableName(Name) ++ "</span></a>".
 
 readableName(Name) ->
-	re:replace(Name, "_", " ", [global, {return, list}]).
+	re:replace(htmlEscape(Name), "_", " ", [global, {return, list}]).
 
 renderDependencyNote(#{<<"dependsOnFailing">> := Cause}) ->
 	"<p class=\"dependency-note\">Dependent on " ++ systemLink(Cause) ++ "</p>";
@@ -170,7 +170,7 @@ renderSystemChecks(SystemChecks) ->
 		fun (Check, Html) ->
 			CheckId = maps:get(<<"id">>, Check),
 			Status = maps:get(<<"status">>, Check, unknown),
-			StatusText = binary_to_list(maps:get(<<"statusText">>, Check, <<"unknown">>)),
+			StatusText = htmlEscape(maps:get(<<"statusText">>, Check, <<"unknown">>)),
 			Link = binary_to_list(maps:get(<<"link">>, Check, <<"">>)),
 			CheckClass = "check " ++ statusToCssClass(Status),
 			% Links can come from third parties (eg commit statuses), so only link to web URLs.
@@ -198,12 +198,12 @@ renderSystemMetrics(SystemMetrics) ->
 		end, SystemMetrics),
 	Html = lists:foldl(
 		fun (Metric, Html) ->
-			MetricId = binary_to_list(maps:get(<<"id">>, Metric)),
+			MetricId = htmlEscape(maps:get(<<"id">>, Metric)),
 			Value = maps:get(<<"value">>, Metric, -1),
 			MetricHtml = lists:flatten(
 				"<tr class=\"metric\">"
 				++ "<td class=\"metricid\">" ++ MetricId ++ "</td>"
-				++ "<td class=\"value\">" ++ lists:flatten(io_lib:format("~p", [Value])) ++ "</td>"
+				++ "<td class=\"value\">" ++ htmlEscape(io_lib:format("~p", [Value])) ++ "</td>"
 				++ formatStringFromInfo(<<"techDetail">>, Metric)
 				++ "</tr>"
 			),
@@ -219,9 +219,10 @@ renderSystemMetrics(SystemMetrics) ->
 			</table>"
 	end.
 
-renderSystemHeader(Name, Host, Type, DupNameCount) ->
-	SystemId = binary_to_list(Name),
-	ReadableName = readableName(SystemId),
+renderSystemHeader(Name, RawHost, Type, DupNameCount) ->
+	SystemId = htmlEscape(Name),
+	Host = htmlEscape(RawHost),
+	ReadableName = readableName(Name),
 	{Emoji, TypeLabel} = typeToEmoji(Type),
 	EmojiHtml = "<span class=\"type-icon\" role=\"img\" aria-label=\""++TypeLabel++"\" title=\""++TypeLabel++"\">"++Emoji++"</span>\n\t\t\t\t",
 	InfoLinkHtml = case Host of
@@ -258,7 +259,7 @@ renderAll(Systems) ->
 	lists:foldl(
 		fun (System, Output) ->
 			Name = maps:get(<<"name">>, System),
-			Host = binary_to_list(maps:get(<<"host">>, System, <<"">>)),
+			Host = maps:get(<<"host">>, System, <<"">>),
 			Status = maps:get(<<"status">>, System),
 			Type = maps:get(<<"type">>, System, unknown),
 			SystemChecks = maps:get(<<"checks">>, System, []),
@@ -420,6 +421,22 @@ renderAll(Systems) ->
 		Result = formatString(<<"debug">>, <<"See https://example.com/path for details">>),
 		?assert(string:str(Result, "<a href=") > 0),
 		?assert(string:str(Result, "https://example.com/path") > 0).
+
+	% Any of these strings can come from outside lucos, so none may add markup
+	render_dashboard_block_escapes_every_value_test() ->
+		Evil = <<"\"><script>x</script>">>,
+		System = #{
+			<<"name">> => Evil, <<"host">> => Evil, <<"status">> => failing,
+			<<"checks">> => [#{<<"id">> => Evil, <<"status">> => failing, <<"statusText">> => Evil,
+				<<"link">> => <<"https://", Evil/binary>>, <<"techDetail">> => Evil, <<"debug">> => Evil}],
+			<<"metrics">> => [#{<<"id">> => Evil, <<"value">> => Evil, <<"techDetail">> => Evil}]
+		},
+		Dependent = System#{<<"name">> => <<"lucos_a">>, <<"dependsOnFailing">> => Evil},
+		% One of the two with the same name has no host, so its name is also shown to tell them apart
+		Html = render_dashboard_block([System, System#{<<"host">> => <<"">>}, Dependent]),
+		?assert(string:str(Html, "Dependent on") > 0),
+		?assert(string:str(Html, "&lt;script&gt;") > 0),
+		?assertEqual(nomatch, re:run(Html, "<script|\"\">|<<")).
 
 	-define(FIXTURE_CHECK, #{<<"id">> => <<"ci">>, <<"status">> => healthy}).
 
