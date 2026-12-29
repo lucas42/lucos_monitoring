@@ -90,7 +90,8 @@ drain_publishes(Latest) ->
 % Each line of the HTML becomes a 'data: <line>' SSE field line.
 % The event is terminated by a blank line (\n\n).
 format_sse_data(Html) ->
-	Prefixed = re:replace(Html, "\n", "\ndata: ", [global, {return, list}]),
+	% A bare \r also ends a line in SSE
+	Prefixed = re:replace(Html, "\r\n|\r|\n", "\ndata: ", [global, {return, list}]),
 	"data: " ++ Prefixed ++ "\n\n".
 
 -ifdef(TEST).
@@ -103,6 +104,9 @@ format_sse_data(Html) ->
 	format_sse_data_multi_line_test() ->
 		Result = format_sse_data("<div>\nhello\n</div>"),
 		?assertEqual("data: <div>\ndata: hello\ndata: </div>\n\n", Result).
+
+	format_sse_data_carriage_return_test() ->
+		?assertEqual("data: a\ndata: event: b\ndata: c\n\n", format_sse_data("a\revent: b\r\nc")).
 
 	format_sse_data_empty_test() ->
 		Result = format_sse_data(""),

@@ -154,8 +154,9 @@ getMetricSummary(SystemMetrics) ->
 
 -endif.
 
+% Subject can include a system name from outside lucos, and a line break would start a new header
 buildContent(Subject, Sender, To, CurrentDate, MessageId, Body) ->
-	"Subject: "++Subject++"\r\nFrom: "++Sender++"\r\nTo: <"++To++">"
+	"Subject: "++[Char || Char <- Subject, Char >= $\s]++"\r\nFrom: "++Sender++"\r\nTo: <"++To++">"
 	++"\r\nDate: "++CurrentDate++"\r\nMessage-ID: "++MessageId++"\r\n\r\n"++Body.
 
 % RFC 5322 date-time format, e.g. "Mon, 20 Jul 2026 20:18:50 +0000". Mail relays
@@ -184,6 +185,10 @@ getDomain(EmailAddress) ->
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
+
+	buildContent_keeps_subject_on_one_line_test() ->
+		Content = buildContent("Issue on a\r\nBcc: b@example.com", "Sender", "to@example.com", "Date", "Id", "Body"),
+		?assertEqual(1, string:str(Content, "Subject: Issue on aBcc: b@example.com\r\nFrom: Sender\r\n")).
 
 	buildContent_includes_message_id_test() ->
 		Content = buildContent("Subject line", "Lucos Monitoring <monitoring@l42.eu>", "to@example.com",

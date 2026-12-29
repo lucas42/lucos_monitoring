@@ -93,10 +93,11 @@ handleRequest(Socket, Method, RequestUri, Headers, StatePid) ->
 					logger:notice("~p GET 200 /event-stream", [ClientIP]),
 					stream_handler:subscribe(Socket);
 				_ ->
-					ContentLength = maps:get('Content-Length', Headers, 0),
-					RequestBody = readBody(Socket, ContentLength),
 					ClientIP = getClientIP(Socket),
-					{StatusCode, ContentType, ResponseBody} = tryController(Method, RequestUri, RequestBody, Headers, StatePid),
+					{StatusCode, ContentType, ResponseBody} = case readBody(Socket, maps:get('Content-Length', Headers, 0)) of
+						{ok, RequestBody} -> tryController(Method, RequestUri, RequestBody, Headers, StatePid);
+						{error, ErrorCode} -> {ErrorCode, "text/plain", getReasonPhrase(ErrorCode)}
+					end,
 					Response = getHeaders(StatusCode, ContentType) ++ ResponseBody,
 					gen_tcp:send(Socket, Response),
 					gen_tcp:close(Socket),
@@ -105,7 +106,7 @@ handleRequest(Socket, Method, RequestUri, Headers, StatePid) ->
 					ok
 			end;
 		{ok, {http_header, _, 'Content-Length', _, Value}} ->
-			{Length, _} = string:to_integer(binary_to_list(Value)),
+			Length = try binary_to_integer(string:trim(Value)) catch error:badarg -> invalid end,
 			handleRequest(Socket, Method, RequestUri, maps:put('Content-Length', Length, Headers), StatePid);
 		{ok, {http_header, _, 'Authorization', _, Value}} ->
 			handleRequest(Socket, Method, RequestUri, maps:put('Authorization', binary_to_list(Value), Headers), StatePid);
@@ -116,12 +117,17 @@ handleRequest(Socket, Method, RequestUri, Headers, StatePid) ->
 			Error
 	end.
 
-readBody(_Socket, 0) -> "";
+% Far more than /suppress/clear needs, which is the only route to use the body
+-define(MAX_BODY_BYTES, 65536).
+
+readBody(_Socket, 0) -> {ok, <<>>};
+readBody(_Socket, Length) when not is_integer(Length); Length < 0 -> {error, 400};
+readBody(_Socket, Length) when Length > ?MAX_BODY_BYTES -> {error, 413};
 readBody(Socket, Length) ->
 	inet:setopts(Socket, [{packet, raw}]),
 	case gen_tcp:recv(Socket, Length) of
-		{ok, Data} -> binary_to_list(Data);
-		_ -> ""
+		{ok, Data} -> {ok, Data};
+		_ -> {error, 400}
 	end.
 
 getClientIP(Socket) ->
@@ -135,9 +141,14 @@ accessLogLevel(RequestUri) ->
 		_ -> notice
 	end.
 
+% Only runs scripts from this server's own files, never inline.
+% lucos_navbar needs data: for its logo and am.l42.eu for its clock.
+-define(CONTENT_SECURITY_POLICY, "default-src 'self'; img-src 'self' data:; connect-src 'self' https://am.l42.eu; object-src 'none'; base-uri 'none'; form-action 'none'").
+
 getHeaders(StatusCode, ContentType) ->
 	getStatusLine(StatusCode) ++
 		"Content-Type: " ++ ContentType ++ "; charset=utf-8\n" ++
+		"Content-Security-Policy: " ++ ?CONTENT_SECURITY_POLICY ++ "\n" ++
 		"\n".
 
 getStatusLine(StatusCode) ->
@@ -151,6 +162,7 @@ getReasonPhrase(StatusCode) ->
 		401 -> "Unauthorized";
 		404 -> "Not Found";
 		405 -> "Method Not Allowed";
+		413 -> "Content Too Large";
 		500 -> "Internal Error"
 	end.
 
@@ -182,6 +194,9 @@ controller(Method, RequestUri, Body, Headers, StatePid) ->
 		"/manifest.json" ->
 			{ok, ManifestFile} = file:read_file("manifest.json"),
 			{200, "application/manifest.json", ManifestFile};
+		"/dashboard.js" ->
+			{ok, ScriptFile} = file:read_file("dashboard.js"),
+			{200, "text/javascript", ScriptFile};
 		"/lucos_navbar.js" ->
 			{ok, ScriptFile} = file:read_file("lucos_navbar.js"),
 			{200, "text/javascript", ScriptFile};
@@ -213,6 +228,33 @@ tryController(Method, RequestUri, Body, Headers, StatePid) ->
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
+
+	% Sends a raw request to handleRequest/2, returning the response
+	request(Request) ->
+		{ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {packet, http_bin}, {ip, {127,0,0,1}}]),
+		{ok, Port} = inet:port(Listen),
+		{ok, Client} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+		{ok, Socket} = gen_tcp:accept(Listen),
+		ok = gen_tcp:send(Client, Request),
+		handleRequest(Socket, no_state_server),
+		{ok, Response} = gen_tcp:recv(Client, 0, 1000),
+		gen_tcp:close(Client),
+		gen_tcp:close(Listen),
+		binary_to_list(Response).
+
+	% Only the headers are sent, so these would hang if the body was waited for
+	too_large_body_is_refused_unread_test() ->
+		?assertMatch("HTTP/1.1 413 " ++ _, request("POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n")).
+
+	invalid_content_length_is_refused_test() ->
+		?assertMatch("HTTP/1.1 400 " ++ _, request("POST / HTTP/1.1\r\nContent-Length: -1\r\n\r\n")),
+		?assertMatch("HTTP/1.1 400 " ++ _, request("POST / HTTP/1.1\r\nContent-Length: x\r\n\r\n")).
+
+	largest_allowed_body_is_read_test() ->
+		Body = lists:duplicate(?MAX_BODY_BYTES, $a),
+		Response = request("POST /robots.txt HTTP/1.1\r\nContent-Length: 65536\r\n\r\n" ++ Body),
+		?assertMatch("HTTP/1.1 200 " ++ _, Response),
+		?assert(string:str(Response, "Content-Security-Policy: default-src 'self';") > 0).
 
 	suppress_clear_requires_auth_test() ->
 		% Phase 3: /suppress/clear requires a valid token
