@@ -1,0 +1,34 @@
+name: Check after merge
+
+# If a merge breaks lucos_monitoring, it can't tell anyone, so this checks it from GitHub.
+# See https://github.com/lucas42/lucos/tree/main/monitoring-check
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_failure:
+        description: Act as though the check failed, to test the alert
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# A newer merge starts the hour of checks again
+concurrency:
+  group: check-after-merge
+  cancel-in-progress: true
+
+jobs:
+  check:
+    # On main so that both ways of starting the check stay the same. lucas42/lucos has no releases to pin to
+    uses: lucas42/lucos/.github/workflows/check-monitoring.yml@main
+    permissions:
+      contents: read
+      issues: write
+    with:
+      force_failure: ${{ inputs.force_failure || false }}
+      # Every 10 minutes for an hour after a merge, as a deploy can be slow, or once if started by hand
+      checks: ${{ github.event_name == 'push' && 7 || 1 }}
