@@ -11,6 +11,7 @@ services:
       - TO_ADDRESS
       - PORT
       - LOGANNE_ENDPOINT
+      - KEY_LUCOS_LOGANNE
       - APP_ORIGIN
       - CLIENT_KEYS
       - SCHEDULE_TRACKER_ENDPOINT

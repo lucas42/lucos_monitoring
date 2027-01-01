@@ -11,6 +11,7 @@ Monitoring tool for lucos services
 * SEND_PASSWORD - the password for the above email address
 * SMTP_RELAY - the SMTP Relay used to log into the above email address
 * TO_ADDRESS - The email address to send notifications to
+* KEY_LUCOS_LOGANNE - the key sent to Loganne with each event; the service won't start without it
 
 ## Running
 `docker compose up --no-build`
