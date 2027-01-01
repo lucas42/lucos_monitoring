@@ -75,6 +75,12 @@ build_failing_checks_array(ChecksMap) ->
 		[Entry | Acc]
 	end, [], ChecksMap).
 
+% Some of httpc's error reasons hold the whole request, and so the key
+safe_reason(Reason) when is_atom(Reason) -> Reason;
+safe_reason({failed_connect, _} = Reason) -> Reason;
+safe_reason({Tag, _}) when is_atom(Tag) -> Tag;
+safe_reason(_) -> unknown.
+
 % emit_event/5 — convenience wrapper for events with no explicit level
 % (monitoringSelfRestart). Defaults level to "routine". Pass System=undefined
 % and RelevantChecks=undefined to omit those fields from the payload.
@@ -115,7 +121,7 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 					logger:error("Loganne returned ~p posting ~p to ~p: ~p", [StatusCode, EventType, Endpoint, ResponseBody]),
 					ok;
 				{error, Reason} ->
-					logger:error("Failed to emit Loganne event ~p to ~p: ~p", [EventType, Endpoint, Reason]),
+					logger:error("Failed to emit Loganne event ~p to ~p: ~p", [EventType, Endpoint, safe_reason(Reason)]),
 					ok
 			catch
 				ExClass:_ ->
@@ -177,6 +183,13 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 		?assert(string:str(Logged, "401") > 0),
 		?assert(string:str(Logged, "monitoringAlert") > 0),
 		?assertEqual(0, string:str(Logged, "test-key")).
+
+	safe_reason_drops_anything_which_could_hold_the_request_test() ->
+		Request = {request, [{"Authorization", "Bearer test-key"}]},
+		?assertEqual(shutdown, safe_reason({shutdown, {{error, function_clause}, [Request]}})),
+		?assertEqual(unknown, safe_reason({Request, crashed, now})),
+		?assertEqual(timeout, safe_reason(timeout)),
+		?assertEqual({failed_connect, econnrefused}, safe_reason({failed_connect, econnrefused})).
 
 	buildEvent_test() ->
 		%% Recovery: no failing checks (host present — shown in parentheses).
