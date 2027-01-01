@@ -118,8 +118,9 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 					logger:error("Failed to emit Loganne event ~p to ~p: ~p", [EventType, Endpoint, Reason]),
 					ok
 			catch
-				ExClass:ExReason ->
-					logger:error("Exception emitting Loganne event ~p to ~p: ~p ~p", [EventType, Endpoint, ExClass, ExReason]),
+				ExClass:_ ->
+					% The reason can include the request, and so the key
+					logger:error("Exception emitting Loganne event ~p to ~p: ~p", [EventType, Endpoint, ExClass]),
 					ok
 			end
 	end,
