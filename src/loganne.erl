@@ -1,5 +1,18 @@
 -module(loganne).
--export([notify/1, notify_startup/0]).
+-export([notify/1, notify_startup/0, require_key/0]).
+-ifdef(TEST).
+-export([log/2]).
+-endif.
+
+% Raises an error naming the variable when there's no key, to stop startup.
+require_key() ->
+	case key() of
+		"" -> error("KEY_LUCOS_LOGANNE environment variable not set");
+		_ -> ok
+	end.
+
+% Surrounding whitespace isn't valid in a header
+key() -> string:trim(os:getenv("KEY_LUCOS_LOGANNE", "")).
 
 notify_startup() ->
 	Host = os:getenv("APP_ORIGIN", os:getenv("SYSTEM", "lucos_monitoring")),
@@ -92,8 +105,10 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 				_ -> maps:put(<<"failingChecks">>, build_failing_checks_array(RelevantChecks), BodyWithSystem)
 			end,
 			Body = jiffy:encode(FullBody),
-			Request = {Endpoint, [{"User-Agent", os:getenv("SYSTEM", "")}], "application/json", Body},
-			try httpc:request(post, Request, [{timeout, timer:seconds(5)}], []) of
+			Headers = [{"User-Agent", os:getenv("SYSTEM", "")}, {"Authorization", "Bearer " ++ key()}],
+			Request = {Endpoint, Headers, "application/json", Body},
+			% A redirect isn't followed, so the key only goes to the configured endpoint
+			try httpc:request(post, Request, [{timeout, timer:seconds(5)}, {autoredirect, false}], []) of
 				{ok, {{_, StatusCode, _}, _, _}} when StatusCode >= 200, StatusCode < 300 ->
 					logger:info("Loganne event ~p sent successfully to ~p", [EventType, Endpoint]);
 				{ok, {{_, StatusCode, _}, _, ResponseBody}} ->
@@ -113,6 +128,54 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
+
+	require_key_test() ->
+		os:unsetenv("KEY_LUCOS_LOGANNE"),
+		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_key()),
+		os:putenv("KEY_LUCOS_LOGANNE", " \n"),
+		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_key()),
+		os:putenv("KEY_LUCOS_LOGANNE", "test-key"),
+		?assertEqual(ok, require_key()),
+		os:unsetenv("KEY_LUCOS_LOGANNE").
+
+	% Sends one event to a local server which answers with Status, returning the request it got
+	send_to_local_server(Status) ->
+		{ok, _} = application:ensure_all_started(inets),
+		{ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127,0,0,1}}]),
+		{ok, Port} = inet:port(Listen),
+		Test = self(),
+		spawn_link(fun() ->
+			{ok, Socket} = gen_tcp:accept(Listen, 2000),
+			{ok, Request} = gen_tcp:recv(Socket, 0, 2000),
+			ok = gen_tcp:send(Socket, "HTTP/1.1 " ++ Status ++ "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+			gen_tcp:close(Socket),
+			Test ! {request, binary_to_list(Request)}
+		end),
+		os:putenv("LOGANNE_ENDPOINT", "http://127.0.0.1:" ++ integer_to_list(Port) ++ "/events"),
+		os:putenv("KEY_LUCOS_LOGANNE", "test-key\n"),
+		ok = emit_event("monitoringAlert", "Some alert", "https://monitoring.example", "lucos_foo", #{}),
+		os:unsetenv("LOGANNE_ENDPOINT"),
+		os:unsetenv("KEY_LUCOS_LOGANNE"),
+		gen_tcp:close(Listen),
+		receive {request, Request} -> Request after 2000 -> error(no_request) end.
+
+	% Used as a logger handler, to pass log messages to the test
+	log(#{msg := {Format, Args}}, #{config := Test}) when is_list(Args) ->
+		Test ! {logged, lists:flatten(io_lib:format(Format, Args))};
+	log(_, _) -> ok.
+
+	key_is_sent_test() ->
+		Request = send_to_local_server("202 Accepted"),
+		?assert(string:str(string:lowercase(Request), "authorization: bearer test-key\r\n") > 0).
+
+	rejected_event_is_logged_without_the_key_test() ->
+		ok = logger:add_handler(loganne_test, ?MODULE, #{config => self(), level => error}),
+		send_to_local_server("401 Unauthorized"),
+		Logged = receive {logged, Message} -> Message after 2000 -> error(nothing_logged) end,
+		ok = logger:remove_handler(loganne_test),
+		?assert(string:str(Logged, "401") > 0),
+		?assert(string:str(Logged, "monitoringAlert") > 0),
+		?assertEqual(0, string:str(Logged, "test-key")).
 
 	buildEvent_test() ->
 		%% Recovery: no failing checks (host present — shown in parentheses).
