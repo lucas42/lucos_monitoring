@@ -162,6 +162,7 @@ getReasonPhrase(StatusCode) ->
 		204 -> "No Content";
 		400 -> "Bad Request";
 		401 -> "Unauthorized";
+		403 -> "Forbidden";
 		404 -> "Not Found";
 		405 -> "Method Not Allowed";
 		413 -> "Content Too Large";
@@ -207,9 +208,12 @@ controller(Method, RequestUri, Body, Headers, StatePid) ->
 				nomatch ->
 					{404, "text/plain", "Not Found"};
 				_ ->
-					case suppression:checkAuth(Headers) of
+					AcceptedScopes = suppression:acceptedScopes(Path),
+					case suppression:checkAuth(Headers, AcceptedScopes) of
 						{error, unauthorized} ->
 							{401, "text/plain", "Unauthorized"};
+						{error, forbidden} ->
+							{403, "text/plain", "Forbidden: requires scope " ++ string:join(AcceptedScopes, " or ")};
 						ok ->
 							case suppression:handle(Path, Method, Body, StatePid) of
 								nomatch -> {404, "text/plain", "Not Found"};
@@ -288,5 +292,37 @@ tryController(Method, RequestUri, Body, Headers, StatePid) ->
 		gen_server:stop(StatePid),
 		os:unsetenv("CLIENT_KEYS"),
 		?assertEqual(401, StatusCode).
+
+	% Every kind of key against both kinds of /suppress/ route
+	suppress_routes_check_scopes_test() ->
+		os:putenv("CLIENT_KEYS", "a=unscoped;b=suppress|monitoring:suppress;c=hook|webhook;d=other|photos:read;e=empty|"),
+		{ok, StatePid} = monitoring_state_server:start_link([], fun(_) -> ok end),
+		Body = "{\"systemDeployed\":\"lucos_test\"}",
+		Status = fun(Method, Path, Token) ->
+			Headers = #{'Authorization' => "Bearer " ++ Token},
+			{Code, _, _} = tryController(Method, Path, Body, Headers, StatePid),
+			Code
+		end,
+		% PUT of an unknown system is a 404, which shows auth passed
+		Expected = [
+			% Token, PUT, DELETE, clear
+			{"unscoped", 404, 204, 204},
+			{"suppress", 404, 204, 204},
+			{"hook", 403, 403, 204},
+			{"other", 403, 403, 403},
+			{"empty", 403, 403, 403},
+			{"suppress|monitoring:suppress", 401, 401, 401},
+			{"unknown", 401, 401, 401}
+		],
+		Actual = [{Token,
+			Status('PUT', "/suppress/lucos_test", Token),
+			Status('DELETE', "/suppress/lucos_test", Token),
+			Status('POST', "/suppress/clear", Token)} || {Token, _, _, _} <- Expected],
+		Forbidden = tryController('PUT', "/suppress/lucos_test", "", #{'Authorization' => "Bearer hook"}, StatePid),
+		gen_server:stop(StatePid),
+		os:unsetenv("CLIENT_KEYS"),
+		?assertEqual(Expected, Actual),
+		?assertEqual({403, "text/plain", "Forbidden: requires scope monitoring:suppress"}, Forbidden),
+		?assertEqual("HTTP/1.1 403 Forbidden\n", getStatusLine(403)).
 
 -endif.
