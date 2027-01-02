@@ -1,18 +1,20 @@
 -module(loganne).
--export([notify/1, notify_startup/0, require_key/0]).
+-export([notify/1, notify_startup/0, require_config/0]).
 -ifdef(TEST).
 -export([log/2]).
 -endif.
 
-% Raises an error naming the variable when there's no key, to stop startup.
-require_key() ->
-	case key() of
-		"" -> error("KEY_LUCOS_LOGANNE environment variable not set");
-		_ -> ok
-	end.
+% Raises an error naming the first missing variable, to stop startup.
+require_config() ->
+	require("KEY_LUCOS_LOGANNE", key()),
+	require("LOGANNE_ENDPOINT", endpoint()).
+
+require(Name, "") -> error(Name ++ " environment variable not set");
+require(_Name, _Value) -> ok.
 
 % Surrounding whitespace isn't valid in a header
 key() -> string:trim(os:getenv("KEY_LUCOS_LOGANNE", "")).
+endpoint() -> string:trim(os:getenv("LOGANNE_ENDPOINT", "")).
 
 notify_startup() ->
 	Host = os:getenv("APP_ORIGIN", os:getenv("SYSTEM", "lucos_monitoring")),
@@ -90,63 +92,66 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks) ->
 % emit_event/6 — full form.  Level is a string (e.g. "routine", "detail")
 % and is always included in the payload.
 emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
-	Endpoint = os:getenv("LOGANNE_ENDPOINT"),
-	case Endpoint of
-		false ->
-			logger:warning("LOGANNE_ENDPOINT not set, skipping event ~p", [EventType]);
-		_ ->
-			BaseBody = #{
-				<<"source">> => <<"lucos_monitoring">>,
-				<<"type">> => list_to_binary(EventType),
-				<<"humanReadable">> => list_to_binary(HumanReadable),
-				<<"url">> => list_to_binary(Url),
-				<<"level">> => list_to_binary(Level)
-			},
-			BodyWithSystem = case SystemStr of
-				undefined -> BaseBody;
-				_ -> maps:put(<<"system">>, list_to_binary(SystemStr), BaseBody)
-			end,
-			FullBody = case RelevantChecks of
-				undefined -> BodyWithSystem;
-				_ -> maps:put(<<"failingChecks">>, build_failing_checks_array(RelevantChecks), BodyWithSystem)
-			end,
-			Body = jiffy:encode(FullBody),
-			Headers = [{"User-Agent", os:getenv("SYSTEM", "")}, {"Authorization", "Bearer " ++ key()}],
-			Request = {Endpoint, Headers, "application/json", Body},
-			% A redirect isn't followed, so the key only goes to the configured endpoint
-			try httpc:request(post, Request, [{timeout, timer:seconds(5)}, {autoredirect, false}], []) of
-				{ok, {{_, StatusCode, _}, _, _}} when StatusCode >= 200, StatusCode < 300 ->
-					logger:info("Loganne event ~p sent successfully to ~p", [EventType, Endpoint]);
-				{ok, {{_, StatusCode, _}, _, ResponseBody}} ->
-					logger:error("Loganne returned ~p posting ~p to ~p: ~p", [StatusCode, EventType, Endpoint, ResponseBody]),
-					ok;
-				{error, Reason} ->
-					logger:error("Failed to emit Loganne event ~p to ~p: ~p", [EventType, Endpoint, safe_reason(Reason)]),
-					ok
-			catch
-				ExClass:_ ->
-					% The reason can include the request, and so the key
-					logger:error("Exception emitting Loganne event ~p to ~p: ~p", [EventType, Endpoint, ExClass]),
-					ok
-			end
+	Endpoint = endpoint(),
+	BaseBody = #{
+		<<"source">> => <<"lucos_monitoring">>,
+		<<"type">> => list_to_binary(EventType),
+		<<"humanReadable">> => list_to_binary(HumanReadable),
+		<<"url">> => list_to_binary(Url),
+		<<"level">> => list_to_binary(Level)
+	},
+	BodyWithSystem = case SystemStr of
+		undefined -> BaseBody;
+		_ -> maps:put(<<"system">>, list_to_binary(SystemStr), BaseBody)
 	end,
-	ok.
+	FullBody = case RelevantChecks of
+		undefined -> BodyWithSystem;
+		_ -> maps:put(<<"failingChecks">>, build_failing_checks_array(RelevantChecks), BodyWithSystem)
+	end,
+	Body = jiffy:encode(FullBody),
+	Headers = [{"User-Agent", os:getenv("SYSTEM", "")}, {"Authorization", "Bearer " ++ key()}],
+	Request = {Endpoint, Headers, "application/json", Body},
+	% A redirect isn't followed, so the key only goes to the configured endpoint
+	try httpc:request(post, Request, [{timeout, timer:seconds(5)}, {autoredirect, false}], []) of
+		{ok, {{_, StatusCode, _}, _, _}} when StatusCode >= 200, StatusCode < 300 ->
+			logger:info("Loganne event ~p sent successfully to ~p", [EventType, Endpoint]);
+		{ok, {{_, StatusCode, _}, _, ResponseBody}} ->
+			logger:error("Loganne returned ~p posting ~p to ~p: ~p", [StatusCode, EventType, Endpoint, ResponseBody]),
+			ok;
+		{error, Reason} ->
+			logger:error("Failed to emit Loganne event ~p to ~p: ~p", [EventType, Endpoint, safe_reason(Reason)]),
+			ok
+	catch
+		ExClass:_ ->
+			% The reason can include the request, and so the key
+			logger:error("Exception emitting Loganne event ~p to ~p: ~p", [EventType, Endpoint, ExClass]),
+			ok
+	end.
 
 
 -ifdef(TEST).
 	-include_lib("eunit/include/eunit.hrl").
 
-	require_key_test() ->
+	require_config_test() ->
 		os:unsetenv("KEY_LUCOS_LOGANNE"),
-		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_key()),
+		os:unsetenv("LOGANNE_ENDPOINT"),
+		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_config()),
 		os:putenv("KEY_LUCOS_LOGANNE", " \n"),
-		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_key()),
+		?assertError("KEY_LUCOS_LOGANNE environment variable not set", require_config()),
 		os:putenv("KEY_LUCOS_LOGANNE", "test-key"),
-		?assertEqual(ok, require_key()),
-		os:unsetenv("KEY_LUCOS_LOGANNE").
+		?assertError("LOGANNE_ENDPOINT environment variable not set", require_config()),
+		os:putenv("LOGANNE_ENDPOINT", " \n"),
+		?assertError("LOGANNE_ENDPOINT environment variable not set", require_config()),
+		os:putenv("LOGANNE_ENDPOINT", "http://127.0.0.1:1/events"),
+		?assertEqual(ok, require_config()),
+		os:unsetenv("KEY_LUCOS_LOGANNE"),
+		os:unsetenv("LOGANNE_ENDPOINT").
 
 	% Sends one event to a local server which answers with Status, returning the request it got
 	send_to_local_server(Status) ->
+		send_to_local_server(Status, fun() -> emit_event("monitoringAlert", "Some alert", "https://monitoring.example", "lucos_foo", #{}) end).
+
+	send_to_local_server(Status, Send) ->
 		{ok, _} = application:ensure_all_started(inets),
 		{ok, Listen} = gen_tcp:listen(0, [binary, {active, false}, {ip, {127,0,0,1}}]),
 		{ok, Port} = inet:port(Listen),
@@ -160,7 +165,7 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 		end),
 		os:putenv("LOGANNE_ENDPOINT", "http://127.0.0.1:" ++ integer_to_list(Port) ++ "/events"),
 		os:putenv("KEY_LUCOS_LOGANNE", "test-key\n"),
-		ok = emit_event("monitoringAlert", "Some alert", "https://monitoring.example", "lucos_foo", #{}),
+		ok = Send(),
 		os:unsetenv("LOGANNE_ENDPOINT"),
 		os:unsetenv("KEY_LUCOS_LOGANNE"),
 		gen_tcp:close(Listen),
@@ -268,18 +273,11 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 			build_failing_checks_array(Bare)
 		).
 
-	notify_startup_no_endpoint_test() ->
-		%% When LOGANNE_ENDPOINT is unset, notify_startup/0 should return without crashing
-		os:unsetenv("LOGANNE_ENDPOINT"),
-		os:putenv("APP_ORIGIN", "https://monitoring.l42.eu"),
-		?assertEqual(ok, notify_startup()),
-		os:unsetenv("APP_ORIGIN").
-
 	notify_startup_inets_not_started_test() ->
 		%% When LOGANNE_ENDPOINT is set but inets is not running, notify_startup/0 must
 		%% return ok without crashing — this is the production failure mode from the
 		%% 2026-05-24 incident where notify_startup was called before the fetchers started inets.
-		os:putenv("LOGANNE_ENDPOINT", "https://loganne.l42.eu/events"),
+		os:putenv("LOGANNE_ENDPOINT", "http://127.0.0.1:1/events"),
 		os:putenv("APP_ORIGIN", "https://monitoring.l42.eu"),
 		case lists:keyfind(inets, 1, application:which_applications()) of
 			false ->
@@ -295,40 +293,17 @@ emit_event(EventType, HumanReadable, Url, SystemStr, RelevantChecks, Level) ->
 		os:unsetenv("LOGANNE_ENDPOINT"),
 		os:unsetenv("APP_ORIGIN").
 
-	emit_event_no_endpoint_test() ->
-		%% When LOGANNE_ENDPOINT is unset, emit_event/5 should return without crashing
-		os:unsetenv("LOGANNE_ENDPOINT"),
-		?assertEqual(ok, emit_event("monitoringAlert", "Some alert", "https://monitoring.l42.eu/#system-lucos_foo", "lucos_foo", #{})).
-
 	notify_builds_url_test() ->
-		%% notify/1 should derive the URL from APP_ORIGIN and System (as anchor).
-		%% We can't easily intercept the HTTP call, so we test via emit_event behaviour:
-		%% with no LOGANNE_ENDPOINT set, notify should return ok without crashing.
-		os:unsetenv("LOGANNE_ENDPOINT"),
 		os:putenv("APP_ORIGIN", "https://monitoring.l42.eu"),
-		?assertEqual(ok, notify(#{host => "foo.example.com", system => "lucos_foo",
-		                          failing_checks => #{}, was_failing => #{},
-		                          suppressed => false, metrics => #{}})),
-		os:unsetenv("APP_ORIGIN").
-
-	notify_missing_app_origin_test() ->
-		%% When APP_ORIGIN is unset, the url field should still be a valid (empty-prefixed) string.
-		os:unsetenv("LOGANNE_ENDPOINT"),
+		Request = send_to_local_server("202 Accepted", fun() ->
+			notify(#{host => "foo.example.com", system => "lucos_foo",
+			         failing_checks => #{<<"ci">> => #{<<"ok">> => false}}, was_failing => #{},
+			         suppressed => true, metrics => #{}})
+		end),
 		os:unsetenv("APP_ORIGIN"),
-		?assertEqual(ok, notify(#{host => "foo.example.com", system => "lucos_foo",
-		                          failing_checks => #{}, was_failing => #{},
-		                          suppressed => false, metrics => #{}})).
-
-	notify_suppressed_no_endpoint_test() ->
-		%% notify/1 with suppressed => true should still return ok without crashing.
-		%% Exercises the full path: buildEvent returns "detail" level, emit_event/6
-		%% includes it in the body.
-		os:unsetenv("LOGANNE_ENDPOINT"),
-		os:putenv("APP_ORIGIN", "https://monitoring.l42.eu"),
-		FailingCheck = #{<<"ci">> => #{<<"ok">> => false}},
-		?assertEqual(ok, notify(#{host => "foo.example.com", system => "lucos_foo",
-		                          failing_checks => FailingCheck, was_failing => #{},
-		                          suppressed => true, metrics => #{}})),
-		os:unsetenv("APP_ORIGIN").
+		[_Headers, Body] = string:split(Request, "\r\n\r\n"),
+		Event = jiffy:decode(list_to_binary(Body), [return_maps]),
+		?assertMatch(#{<<"url">> := <<"https://monitoring.l42.eu/#system-lucos_foo">>,
+		               <<"type">> := <<"monitoringAlertSuppressed">>, <<"level">> := <<"detail">>}, Event).
 
 -endif.

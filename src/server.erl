@@ -4,8 +4,8 @@
 
 start(_StartType, _StartArgs) ->
 	configureLogLevel(),
-	% Outside the try, so that a missing key stops the service
-	loganne:require_key(),
+	% Outside the try, so that missing config stops the service
+	loganne:require_config(),
 	try
 		{Port, _} = string:to_integer(os:getenv("PORT", "8080")),
 		stream_handler:start(),
